@@ -105,7 +105,7 @@ type Outcome = Result<(Vec<(Vec<u8>, mmbt::Rec)>, usize, Vec<(usize, usize)>), P
 
 fn run(t: &[u8], strand: bool, k: usize) -> Outcome {
     let mut c = Chroms::new();
-    let p: Parsed = parse_in_parts(t, &mut c, BedOpts { strand }, k)?;
+    let p: Parsed = parse_in_parts(t, &mut c, BedOpts { strand, ..BedOpts::default() }, k)?;
     let recs = p.recs.iter().map(|r| (c.name(r.chrom).to_vec(), *r)).collect();
     Ok((recs, p.ncols, p.header))
 }

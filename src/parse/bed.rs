@@ -5,17 +5,25 @@
 //! `sort`) on 2026-12-06:
 //! - Columns are separated by single tabs. Spaces inside a column are
 //!   part of it.
-//! - Empty lines, and header lines (bedtools' `isHeaderLine`: `#`, `>`,
-//!   `!`, `track`, `browser`, and `chrom`/`chr` + whitespace + non-digit)
-//!   are skipped anywhere in the file. Those before the first record are
-//!   kept for `--header`.
-//! - A `\r` before the line end is dropped (it is not part of the line).
+//! - Every `\r` at the end of a line is dropped (it is not part of the
+//!   line). A missing final newline is fine.
+//! - Empty lines, and lines of nothing but whitespace, are blank: skipped,
+//!   and the next record is marked [`Rec::after_blank`] (bedtools' `merge`
+//!   ends the interval it is building at a blank line). bedtools 2.31.1
+//!   errors on a whitespace-only line among the first few data lines (its
+//!   type checker), and skips it further on; mmbt always skips it.
+//! - Header lines are skipped anywhere in the file. Which lines they are
+//!   depends on the bedtools reader matched ([`HeaderRule`]); the leading
+//!   ones are kept for `--header`.
+//! - A coordinate is digits (leading zeros allowed), or what bedtools'
+//!   `str2chrPos` also accepts: `-0`, and digits with an exponent (`1e+05`,
+//!   as R writes 100000), read as a double and truncated. Such lines are
+//!   flagged [`Rec::renumber`], because bedtools prints the number again.
 //! - Errors: fewer than 3 columns; a different number of columns from the
 //!   first record; an empty column (two tabs in a row, or a tab at either
-//!   end of the line); a start or end that is not all digits (`+1`, `-1`,
-//!   ` 1`); an end before the start; a coordinate above `i64::MAX`.
-//! - Leading zeros are accepted, and bedtools prints the number without
-//!   them, so such a line is flagged [`Rec::renumber`].
+//!   end of the line); a start or end that is not a coordinate (`+1`, `-1`,
+//!   ` 1`, `1.5e3`); an end before the start; a coordinate above
+//!   `i64::MAX`.
 //!
 //! Parsing runs on several threads: the text is cut at line ends into a
 //! part per thread, each part is parsed with its own chromosome table, and
@@ -23,7 +31,7 @@
 //! errors are the same whatever the number of threads.
 
 use crate::chrom::{ChromId, Chroms, NameMap};
-use crate::num::parse_coord_in;
+use crate::num::{parse_coord_in, parse_coord_str2chrpos};
 use crate::rec::{Rec, Recs, Strand};
 use crate::text::{Text, display_name};
 use crate::scan::tab_nl_masks;
@@ -31,11 +39,24 @@ use memchr::memchr;
 use std::fmt;
 use std::path::Path;
 
+/// Which bedtools reader's header lines to skip.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HeaderRule {
+    /// The newer reader (`merge`, `intersect` and most commands):
+    /// [`is_header`].
+    #[default]
+    New,
+    /// The older reader that `sort` uses: [`is_header_old`].
+    Old,
+}
+
 /// What to parse beyond the coordinates.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct BedOpts {
     /// parse column 6 as the strand
     pub strand: bool,
+    /// which lines are headers
+    pub header: HeaderRule,
 }
 
 /// What is wrong with a line.
@@ -115,29 +136,93 @@ fn c_space(b: u8) -> bool {
     matches!(b, b' ' | b'\t' | b'\n' | 0x0b | 0x0c | b'\r')
 }
 
-/// bedtools' `isHeaderLine` (`src/utils/general/ParseTools.cpp`): a line
-/// starting with `>`, `!` or `#`; or, ignoring case, with `browser` or
-/// `track`; or with `chrom` or `chr` followed by whitespace and then not a
-/// digit (a column-name line such as `chrom<TAB>start<TAB>end`). Bytes
-/// past the end read as C's terminating NUL.
+/// bedtools' `isHeaderLine` as built on x86_64 (`ParseTools.cpp`; the
+/// generic version under `#else` differs): a line starting with `>`, `!`
+/// or `#`; or, if it is longer than four bytes and ignoring case, one
+/// starting with `browser`, `track` or `visibility` (or a prefix of them
+/// running to the end of the line), `chrom` and a whitespace byte, or
+/// `chr`, a space and a digit. So `chrom<TAB>start<TAB>end` and
+/// `chrom<TAB>1<TAB>2` are headers, and so is `chr 1<TAB>5<TAB>10` (a
+/// chromosome name with a space), but `chr<TAB>start` and `chr X` are not.
 pub fn is_header(line: &[u8]) -> bool {
     let Some(&c) = line.first() else {
         return false;
     };
-    let at = |i: usize| line.get(i).copied().unwrap_or(0);
-    let starts = |p: &[u8]| line.len() >= p.len() && line[..p.len()].eq_ignore_ascii_case(p);
-    match c {
-        b'>' | b'!' | b'#' => true,
-        b'c' | b'C' => {
-            // "chr" + whitespace, or "chrom" + whitespace, then no digit
-            starts(b"chr")
-                && ((c_space(at(3)) && !at(4).is_ascii_digit())
-                    || (starts(b"chrom") && c_space(at(5)) && !at(6).is_ascii_digit()))
-        }
-        b'b' | b'B' => starts(b"browser"),
-        b't' | b'T' => starts(b"track"),
-        _ => false,
+    if matches!(c, b'>' | b'!' | b'#') {
+        return true;
     }
+    if line.len() <= 4 {
+        return false;
+    }
+    // C string semantics: an embedded NUL ends the line
+    let at = |i: usize| line.get(i).copied().unwrap_or(0);
+    let peek = u32::from_le_bytes([line[0], line[1], line[2], line[3]]) | 0x2020_2020;
+    let (full, space, digit): (&[u8], bool, bool) = match peek {
+        0x6f72_6863 => (b"chrom", true, false),
+        // "chr " (the `chr<TAB>` case in the source can never match, as
+        // the OR turns a tab into ')')
+        0x2072_6863 => (b"chr", true, true),
+        0x776f_7262 => (b"browser", false, false),
+        0x6361_7274 => (b"track", false, false),
+        0x6973_6976 => (b"visibility", false, false),
+        _ => return false,
+    };
+    let mut i = 0;
+    while i < full.len() && at(i) != 0 {
+        if at(i).to_ascii_lowercase() != full[i] {
+            return false;
+        }
+        i += 1;
+    }
+    if space {
+        if !c_space(at(i)) {
+            return false;
+        }
+        i += 1;
+    }
+    !digit || at(i).is_ascii_digit()
+}
+
+/// The header test of bedtools' older reader (`bedFile.cpp`, used by
+/// `sort`): a line starting with `#`, `browser` or `track`, case
+/// sensitive.
+pub fn is_header_old(line: &[u8]) -> bool {
+    line.starts_with(b"#") || line.starts_with(b"browser") || line.starts_with(b"track")
+}
+
+/// The header lines bedtools prints for `-header`, as byte ranges of
+/// `text` (each without its line end). Newer reader: empty lines at the
+/// very start are passed over, then the header is the run of header lines
+/// up to the first line that is not one. Older reader (`sort`): the run of
+/// header lines at the very start, with any `\r` kept.
+pub fn leading_header(text: &[u8], rule: HeaderRule) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut ls = 0;
+    while ls < text.len() {
+        let nl = memchr(b'\n', &text[ls..]).map_or(text.len(), |i| ls + i);
+        let line = &text[ls..nl];
+        match rule {
+            HeaderRule::New => {
+                let n = line.iter().rposition(|&b| b != b'\r').map_or(0, |i| i + 1);
+                if n == 0 && out.is_empty() {
+                    // skipped before the header is looked for
+                } else if is_header(&line[..n]) {
+                    out.push((ls, ls + n));
+                } else {
+                    break;
+                }
+            }
+            HeaderRule::Old => {
+                if is_header_old(line) {
+                    out.push((ls, nl));
+                } else {
+                    break;
+                }
+            }
+        }
+        ls = nl + 1;
+    }
+    out
 }
 
 /// One part of the text, parsed with its own chromosome table.
@@ -150,8 +235,9 @@ struct Part {
     lines: u64,
     /// the first record's line (local) and column count
     first: Option<(u64, usize)>,
-    /// header lines before the first record (absolute offsets)
-    header: Vec<(usize, usize)>,
+    /// whether a blank line follows the part's last record (or, with no
+    /// records, is anywhere in the part)
+    blank_end: bool,
     /// the first error, with a local line number
     err: Option<ParseError>,
 }
@@ -202,6 +288,8 @@ struct PartParser<'a> {
     local: NameMap<u32>,
     /// the previous record's chromosome: its name's span and local id
     last: Option<(usize, usize, u32)>,
+    /// a blank line since the last record
+    blank: bool,
 }
 
 impl PartParser<'_> {
@@ -209,17 +297,47 @@ impl PartParser<'_> {
     #[inline(always)]
     fn line(&mut self, ls: usize, le_raw: usize, f: &Fields, line_no: u64) -> Result<(), ErrorKind> {
         let s = &self.text[self.lo..];
-        let le = if le_raw > ls && s[le_raw - 1] == b'\r' { le_raw - 1 } else { le_raw };
+        let mut le = le_raw;
+        while le > ls && s[le - 1] == b'\r' {
+            le -= 1;
+        }
         let line = &s[ls..le];
         if line.is_empty() {
+            self.blank = true;
             return Ok(());
         }
-        if is_header(line) {
-            if self.part.first.is_none() {
-                self.part.header.push((self.lo + ls, self.lo + le));
+        let header = match self.opts.header {
+            HeaderRule::New => is_header(line),
+            HeaderRule::Old => is_header_old(line),
+        };
+        if header {
+            return Ok(());
+        }
+        match self.record(ls, le, f, line_no) {
+            Ok(()) => Ok(()),
+            Err(kind) => self.not_a_record(ls, le, line_no, kind),
+        }
+    }
+
+    /// A line that failed as a record: blank if it is all whitespace (it
+    /// can't be a record then), else the error.
+    #[cold]
+    fn not_a_record(&mut self, ls: usize, le: usize, line_no: u64, kind: ErrorKind) -> Result<(), ErrorKind> {
+        let line = &self.text[self.lo + ls..self.lo + le];
+        if line.iter().all(|&b| c_space(b)) {
+            if matches!(self.part.first, Some((l, _)) if l == line_no) {
+                self.part.first = None;
             }
+            self.blank = true;
             return Ok(());
         }
+        Err(kind)
+    }
+
+    /// A line that is not empty and not a header: a record or an error.
+    #[inline(always)]
+    fn record(&mut self, ls: usize, le: usize, f: &Fields, line_no: u64) -> Result<(), ErrorKind> {
+        let s = &self.text[self.lo..];
         let ncols = f.ntabs + 1;
         match self.part.first {
             None => self.part.first = Some((line_no, ncols)),
@@ -242,13 +360,20 @@ impl PartParser<'_> {
         let (sa, sb) = (t[0] + 1, t[1]);
         let (ea, eb) = (t[1] + 1, if f.ntabs >= 3 { t[2] } else { le });
         let lo = self.lo;
-        let start = parse_coord_in(self.text, lo + sa, lo + sb).ok_or(ErrorKind::BadStart)?;
-        let end = parse_coord_in(self.text, lo + ea, lo + eb).ok_or(ErrorKind::BadEnd)?;
+        let (start, end, odd) =
+            match (parse_coord_in(self.text, lo + sa, lo + sb), parse_coord_in(self.text, lo + ea, lo + eb)) {
+                (Some(a), Some(b)) => (a, b, false),
+                _ => {
+                    let a = parse_coord_str2chrpos(&s[sa..sb]).ok_or(ErrorKind::BadStart)?;
+                    let b = parse_coord_str2chrpos(&s[ea..eb]).ok_or(ErrorKind::BadEnd)?;
+                    (a, b, true)
+                }
+            };
         let (sf, ef) = (&s[sa..sb], &s[ea..eb]);
         if end < start {
             return Err(ErrorKind::EndBeforeStart { start, end });
         }
-        let renumber = (sf.len() > 1 && sf[0] == b'0') || (ef.len() > 1 && ef[0] == b'0');
+        let renumber = odd || (sf.len() > 1 && sf[0] == b'0') || (ef.len() > 1 && ef[0] == b'0');
         let strand = if self.opts.strand && ncols >= 6 {
             match &s[t[4] + 1..if f.ntabs >= 6 { t[5] } else { le }] {
                 b"+" => Strand::Plus,
@@ -268,9 +393,12 @@ impl PartParser<'_> {
                 id
             }
         };
-        self.part
-            .recs
-            .push(Rec::new(ChromId(id), start, end, (self.lo + ls) as u64, len, strand, renumber));
+        let mut r = Rec::new(ChromId(id), start, end, (self.lo + ls) as u64, len, strand, renumber);
+        if self.blank {
+            r = r.with_after_blank();
+            self.blank = false;
+        }
+        self.part.recs.push(r);
         Ok(())
     }
 
@@ -302,11 +430,12 @@ fn parse_part(text: &[u8], lo: usize, hi: usize, opts: BedOpts) -> Part {
             names: Vec::new(),
             lines: 0,
             first: None,
-            header: Vec::new(),
+            blank_end: false,
             err: None,
         },
         local: NameMap::default(),
         last: None,
+        blank: false,
     };
     let mut f = Fields { tabs: [0; 6], ntabs: 0, last_tab: usize::MAX, empty: 0 };
     let mut ls = 0usize;
@@ -352,6 +481,7 @@ fn parse_part(text: &[u8], lo: usize, hi: usize, opts: BedOpts) -> Part {
         }
     }
     pp.part.lines = line_no;
+    pp.part.blank_end = pp.blank;
     pp.part
 }
 
@@ -382,7 +512,7 @@ pub struct Parsed {
     pub recs: Recs,
     /// columns per line (0 if there are no records)
     pub ncols: usize,
-    /// header lines before the first record, as byte ranges of the text
+    /// the header lines bedtools prints for `-header` ([`leading_header`])
     pub header: Vec<(usize, usize)>,
 }
 
@@ -418,20 +548,16 @@ pub fn parse_in_parts(text: &[u8], chroms: &mut Chroms, opts: BedOpts, k: usize)
                 .collect()
         })
     };
-    join_parts(text, parts, chroms)
+    join_parts(text, parts, chroms, opts.header)
 }
 
 /// Joins parsed parts in order: the first error (with its line number in
 /// the whole text), column counts checked across parts, local chromosome
 /// ids replaced by ids in `chroms`.
-fn join_parts(text: &[u8], parts: Vec<Part>, chroms: &mut Chroms) -> Result<Parsed, ParseError> {
+fn join_parts(text: &[u8], mut parts: Vec<Part>, chroms: &mut Chroms, rule: HeaderRule) -> Result<Parsed, ParseError> {
     let mut before = 0u64;
     let mut ncols: Option<usize> = None;
-    let mut header = Vec::new();
     for p in &parts {
-        if ncols.is_none() {
-            header.extend_from_slice(&p.header);
-        }
         if let Some((l, nc)) = p.first {
             match ncols {
                 None => ncols = Some(nc),
@@ -448,6 +574,18 @@ fn join_parts(text: &[u8], parts: Vec<Part>, chroms: &mut Chroms) -> Result<Pars
             return Err(ParseError { line: before + e.line, kind: e.kind.clone() });
         }
         before += p.lines;
+    }
+    // a blank line at the end of one part comes before the next record
+    let mut carry = false;
+    for p in &mut parts {
+        if let Some(r) = p.recs.first_mut() {
+            if carry {
+                *r = r.with_after_blank();
+            }
+            carry = p.blank_end;
+        } else {
+            carry |= p.blank_end;
+        }
     }
     let maps: Vec<Vec<ChromId>> = parts
         .iter()
@@ -470,7 +608,7 @@ fn join_parts(text: &[u8], parts: Vec<Part>, chroms: &mut Chroms) -> Result<Pars
             }
         });
     }
-    Ok(Parsed { recs: Recs::from_segs(segs), ncols: ncols.unwrap_or(0), header })
+    Ok(Parsed { recs: Recs::from_segs(segs), ncols: ncols.unwrap_or(0), header: leading_header(text, rule) })
 }
 
 /// A BED file read whole: its text and its records.
@@ -483,7 +621,8 @@ pub struct Bed {
     pub recs: Recs,
     /// columns per line
     pub ncols: usize,
-    /// header lines before the first record, as byte ranges of `text`
+    /// the header lines bedtools prints for `-header`, as byte ranges of
+    /// `text`
     pub header: Vec<(usize, usize)>,
 }
 
@@ -601,9 +740,12 @@ mod tests {
         assert_eq!(v, [iv("chr1", 5_000_000_000, 5_000_000_010)]);
         let (v, _) = parse("chr1\t1\t15\ta b\nchr1\t12\t18\tc d\n").unwrap();
         assert_eq!(v.len(), 2);
-        // a space in the name: bedtools sort keeps it (merge and intersect
-        // drop it, which is left for later)
+        // "chr " and a digit starts a header line for the newer reader
+        // (merge and intersect drop the line), not for sort's older one
         let (v, _) = parse("chr 1\t1\t15\n").unwrap();
+        assert!(v.is_empty());
+        let old = BedOpts { header: HeaderRule::Old, ..BedOpts::default() };
+        let (v, _) = parse_with(b"chr 1\t1\t15\n", old, 1).unwrap();
         assert_eq!(v, [iv("chr 1", 1, 15)]);
         let (v, _) = parse("").unwrap();
         assert!(v.is_empty());
@@ -634,20 +776,64 @@ mod tests {
 
     #[test]
     fn header_rule_is_bedtools() {
+        // the x86_64 isHeaderLine, as probed on bedtools 2.31.1 `merge`
         for h in [
-            "#x", ">x", "!x", "track", "TRACK name=a", "trackhub", "browser position",
-            "chrom\tstart\tend", "CHROM start", "chrom ", "chr\tstart\tend", "Chr x", "chrom\t",
+            "#x", ">x", "!x", "track", "TRACK name=a", "trackhub", "browser position", "brows",
+            "visibility full", "chrom\tstart\tend", "CHROM start", "chrom ", "chrom\t", "chrom\t1\t2",
+            "chr 1\t5\t10", "Chr 9", "#", ">",
         ] {
             assert!(is_header(h.as_bytes()), "{h:?}");
         }
-        for d in ["chrom\t1\t2", "chr\t1\t2", "chr1\t1\t2", "chromosome\t1\t2", "scaffold\t1\t2", " #x", ""] {
+        for d in [
+            "chr\tstart\tend", "chr1\t1\t2", "chr\t1\t2", "chromosome\t1\t2", "scaffold\t1\t2", " #x", "", "Chr x",
+            "chr X\t0\t10", "trac", "chro", "chrom", "chromX", "chr\x001\t2",
+        ] {
             assert!(!is_header(d.as_bytes()), "{d:?}");
         }
+        assert!(is_header_old(b"#x") && is_header_old(b"track") && is_header_old(b"browserx"));
+        assert!(!is_header_old(b"Track") && !is_header_old(b"chrom\tstart") && !is_header_old(b">x"));
+    }
+
+    #[test]
+    fn leading_header_rules() {
+        let new = |t: &str| -> Vec<String> {
+            leading_header(t.as_bytes(), HeaderRule::New).iter().map(|&(a, b)| t[a..b].to_string()).collect()
+        };
+        let old = |t: &str| -> Vec<String> {
+            leading_header(t.as_bytes(), HeaderRule::Old).iter().map(|&(a, b)| t[a..b].to_string()).collect()
+        };
+        assert_eq!(new("#a\r\ntrack x\nchr1\t1\t2\n#b\n"), ["#a", "track x"]);
+        assert_eq!(new("\n\n#a\nchr1\t1\t2\n"), ["#a"]);
+        assert_eq!(new("#a\n\n#b\nchr1\t1\t2\n"), ["#a"]);
+        assert_eq!(new(" \n#a\n"), Vec::<String>::new());
+        assert_eq!(new("#only"), ["#only"]);
+        assert_eq!(old("#a\r\ntrack x\nTrack y\n"), ["#a\r", "track x"]);
+        assert_eq!(old("\n#a\n"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn blank_lines_mark_the_next_record() {
+        let t = "chr1\t0\t10\n\nchr1\t5\t20\n#c\nchr1\t6\t9\n \t\nchr1\t7\t9\n\r\nchr1\t8\t9\n";
+        let (_, p) = parse(t).unwrap();
+        let b: Vec<bool> = p.recs.iter().map(|r| r.after_blank()).collect();
+        assert_eq!(b, [false, true, false, true, true]);
+        // a whitespace-only line before the first record does not set the columns
+        let (v, p) = parse("  \nchr1\t0\t10\tx\n").unwrap();
+        assert_eq!((v.len(), p.ncols, p.recs[0].after_blank()), (1, 4, true));
+    }
+
+    #[test]
+    fn str2chrpos_coordinates() {
+        let (v, p) = parse("chr1\t1e3\t1e+05\nchr1\t-0\t15e-1\n").unwrap();
+        assert_eq!(v, [iv("chr1", 1000, 100_000), iv("chr1", 0, 1)]);
+        assert!(p.recs.iter().all(|r| r.renumber()));
+        assert_eq!(err("chr1\t1.5e3\t2000\n").kind, ErrorKind::BadStart);
+        assert_eq!(err("chr1\t0\t1e\n").kind, ErrorKind::BadEnd);
     }
 
     #[test]
     fn strand_when_asked() {
-        let opts = BedOpts { strand: true };
+        let opts = BedOpts { strand: true, ..BedOpts::default() };
         let t = b"c\t1\t2\tn\t0\t+\nc\t1\t2\tn\t0\t-\nc\t1\t2\tn\t0\t.\nc\t1\t2\tn\t0\tx\n";
         let (_, p) = parse_with(t, opts, 1).unwrap();
         let s: Vec<Strand> = p.recs.iter().map(|r| r.strand()).collect();
@@ -716,7 +902,7 @@ mod tests {
         for seed in 1..4 {
             let text = random_bed(seed, 120_000);
             assert!(text.len() > 4 * MIN_PART);
-            let opts = BedOpts { strand: true };
+            let opts = BedOpts { strand: true, ..BedOpts::default() };
             let one = summary(&text, 1, opts).unwrap();
             for threads in [2, 3, 5, 8] {
                 assert_eq!(summary(&text, threads, opts).unwrap(), one, "seed {seed} threads {threads}");
@@ -763,15 +949,16 @@ mod tests {
 
     // ---- differential: the parser against a deliberately naive one
 
-    /// What a record must be: name, start, end, strand, renumber, line.
-    type Want = (Vec<u8>, u64, u64, Strand, bool, Vec<u8>);
+    /// What a record must be: name, start, end, strand, renumber, after a
+    /// blank line, line.
+    type Want = (Vec<u8>, u64, u64, Strand, bool, bool, Vec<u8>);
 
     /// Records, columns per line, header lines.
     type Got = Result<(Vec<Want>, usize, Vec<Vec<u8>>), ParseError>;
 
     /// The rules in the module docs, written as plainly as possible: split
     /// on '\n', drop a '\r', split on '\t'.
-    fn naive(text: &[u8], strand: bool) -> Got {
+    fn naive(text: &[u8], strand: bool, rule: HeaderRule) -> Got {
         fn num(s: &[u8]) -> Option<u64> {
             if s.is_empty() || !s.iter().all(u8::is_ascii_digit) {
                 return None;
@@ -784,19 +971,37 @@ mod tests {
             lines.pop();
         }
         let (mut out, mut first, mut header) = (Vec::new(), None::<usize>, Vec::new());
+        // header capture: done once any line other than a header (or an
+        // empty line before the first header) is seen
+        let (mut blank, mut in_header, mut seen_other) = (false, false, false);
         for (i, raw) in lines.iter().enumerate() {
             let line_no = i as u64 + 1;
-            let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+            let mut line: &[u8] = raw;
+            while let Some(l) = line.strip_suffix(b"\r") {
+                line = l;
+            }
             let e = |kind| Err(ParseError { line: line_no, kind });
-            if line.is_empty() {
+            if line.is_empty() || line.iter().all(|&b| b" \t\x0b\x0c\r".contains(&b)) {
+                blank = true;
+                if line.is_empty() && !in_header && header.is_empty() && !seen_other {
+                    // empty lines before the header are passed over
+                } else {
+                    seen_other = true;
+                }
+                in_header = false;
                 continue;
             }
-            if is_header(line) {
-                if first.is_none() {
+            if rule == HeaderRule::Old && is_header_old(line) {
+                continue;
+            }
+            if rule == HeaderRule::New && is_header(line) {
+                if !seen_other {
                     header.push(line.to_vec());
+                    in_header = true;
                 }
                 continue;
             }
+            seen_other = true;
             let f: Vec<&[u8]> = line.split(|&b| b == b'\t').collect();
             let n = f.len();
             match first {
@@ -810,30 +1015,46 @@ mod tests {
             if let Some(i) = f.iter().position(|x| x.is_empty()) {
                 return e(ErrorKind::EmptyField(i + 1));
             }
-            let Some(s) = num(f[1]) else { return e(ErrorKind::BadStart) };
-            let Some(en) = num(f[2]) else { return e(ErrorKind::BadEnd) };
+            let (s, en) = match (num(f[1]), num(f[2])) {
+                (Some(s), Some(en)) => (s, en),
+                _ => {
+                    let Some(s) = crate::num::parse_coord_str2chrpos(f[1]) else { return e(ErrorKind::BadStart) };
+                    let Some(en) = crate::num::parse_coord_str2chrpos(f[2]) else { return e(ErrorKind::BadEnd) };
+                    (s, en)
+                }
+            };
             if en < s {
                 return e(ErrorKind::EndBeforeStart { start: s, end: en });
             }
-            let renumber = [f[1], f[2]].iter().any(|x| x.len() > 1 && x[0] == b'0');
+            let renumber = [f[1], f[2]].iter().any(|x| (x.len() > 1 && x[0] == b'0') || !x.iter().all(u8::is_ascii_digit));
             let st = match (strand && n >= 6).then(|| f[5]) {
                 Some(b"+") => Strand::Plus,
                 Some(b"-") => Strand::Minus,
                 _ => Strand::Unknown,
             };
-            out.push((f[0].to_vec(), s, en, st, renumber, line.to_vec()));
+            out.push((f[0].to_vec(), s, en, st, renumber, blank, line.to_vec()));
+            blank = false;
+        }
+        if rule == HeaderRule::Old {
+            // the run of header lines at the very start, '\r' and all
+            header = text.split(|&b| b == b'\n').take_while(|l| is_header_old(l)).map(<[u8]>::to_vec).collect();
+            if text.ends_with(b"\n") && header.len() == lines.len() + 1 {
+                header.pop();
+            }
         }
         Ok((out, first.unwrap_or(0), header))
     }
 
     /// The parser's answer in the naive one's terms, cut into `k` parts.
-    fn fast(text: &[u8], strand: bool, k: usize) -> Got {
+    fn fast(text: &[u8], strand: bool, rule: HeaderRule, k: usize) -> Got {
         let mut c = Chroms::new();
-        let p = parse_in_parts(text, &mut c, BedOpts { strand }, k)?;
+        let p = parse_in_parts(text, &mut c, BedOpts { strand, header: rule }, k)?;
         let recs = p
             .recs
             .iter()
-            .map(|r| (c.name(r.chrom).to_vec(), r.start, r.end, r.strand(), r.renumber(), r.line(text).to_vec()))
+            .map(|r| {
+                (c.name(r.chrom).to_vec(), r.start, r.end, r.strand(), r.renumber(), r.after_blank(), r.line(text).to_vec())
+            })
             .collect();
         let header = p.header.iter().map(|&(a, b)| text[a..b].to_vec()).collect();
         Ok((recs, p.ncols, header))
@@ -842,7 +1063,7 @@ mod tests {
     /// A random line: mostly good BED6 (or BED3 for a whole file), with
     /// every kind of trouble now and then.
     fn random_line(r: &mut Rng, cols: usize, out: &mut Vec<u8>) {
-        let chrom = ["chr1", "chr2", "chrom", "chr", "scaffold_12", "c", "Chr 1"][r.below(7) as usize];
+        let chrom = ["chr1", "chr2", "chrom", "chr", "scaffold_12", "c", "Chr 1", "chr X"][r.below(8) as usize];
         let s = match r.below(10) {
             0 => r.below(10),
             1 => r.below(1 << 62),
@@ -867,17 +1088,22 @@ mod tests {
             5 => fields[r.below(cols as u64) as usize].clear(),
             6 => fields[1] = b"18446744073709551616".to_vec(),
             7 => fields[1] = b"9223372036854775807".to_vec(),
+            8 => fields[1] = ["1e3", "-0", "1e+05", "15e-1", "1.5e3", "1e", "-1e2"][r.below(7) as usize].into(),
+            9 => fields[2] = ["2e9", "-0", "1E2"][r.below(3) as usize].into(),
             _ => {}
         }
         let mut line = fields.join(&b'\t');
         match r.below(30) {
-            0 => line = b"#comment\tx".to_vec(),
+            0 => line = [&b"#comment\tx"[..], b"track name=x", b"Track x", b">x", b"browser"][r.below(5) as usize].to_vec(),
             1 => line = b"track name=x".to_vec(),
             2 => line = b"chrom\tstart\tend".to_vec(),
             3 => line.clear(),
             4 => line.push(b'\t'),
             5 => line.push(b'\r'),
             6 => line.insert(0, b' '),
+            8 => line = [&b"  "[..], b"\t", b" \t ", b"\r", b"\x0b"][r.below(5) as usize].to_vec(),
+            9 => line.extend_from_slice(b"\r\r"),
+            10 => line = b"chrom\t1\t2".to_vec(),
             7 => {
                 // a random byte anywhere
                 let at = r.below(line.len() as u64 + 1) as usize;
@@ -911,10 +1137,12 @@ mod tests {
                 text.pop(); // no final newline
             }
             let strand = r.below(2) == 0;
-            let want = naive(&text, strand);
+            let rule = if r.below(3) == 0 { HeaderRule::Old } else { HeaderRule::New };
+            let want = naive(&text, strand, rule);
             ok += want.is_ok() as usize;
             for k in [1, 2, 3, 7] {
-                assert_eq!(fast(&text, strand, k), want, "case {case}, {k} parts:\n{}", String::from_utf8_lossy(&text));
+                let got = fast(&text, strand, rule, k);
+                assert_eq!(got, want, "case {case}, {rule:?}, {k} parts:\n{}", String::from_utf8_lossy(&text));
             }
         }
         // both outcomes must be well represented, or the test tests little

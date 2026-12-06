@@ -110,9 +110,68 @@ fn parse_long(s: &[u8]) -> Option<u64> {
     (v <= MAX_COORD).then_some(v)
 }
 
+/// A coordinate the way bedtools' `str2chrPos` reads one, for the fields
+/// [`parse_coord`] rejects: `-` and digits (only `-0` is not negative),
+/// or digits followed by an exponent, which `strtod` reads whole and the
+/// cast truncates toward zero (`1e+05` is 100000, `15e-1` is 1, `1e-3` is
+/// 0). Anything else, a negative value, or one that is not below 2^63 is
+/// `None`, as bedtools rejects them. (On x86_64 the cast of a value at or
+/// above 2^63 gives `INT64_MIN`, which bedtools then rejects as negative.)
+/// Checked against bedtools 2.31.1 `merge` on 2026-12-06.
+#[cold]
+pub fn parse_coord_str2chrpos(s: &[u8]) -> Option<u64> {
+    let (neg, rest) = match s.split_first() {
+        Some((b'-', r)) => (true, r),
+        _ => (false, s),
+    };
+    let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if digits == rest.len() {
+        if digits == 0 {
+            // bedtools reads "-" (and "") as 0, but its type checker
+            // rejects such a line at the top of a file: an error here
+            return None;
+        }
+        let v = parse_long(rest)?;
+        return (!neg || v == 0).then_some(v);
+    }
+    if digits == 0 || !matches!(rest[digits], b'e' | b'E') {
+        return None;
+    }
+    // what strtod reads in full here is exactly a Rust float literal:
+    // `-?D+[eE][+-]?D+`
+    let v: f64 = std::str::from_utf8(s).ok()?.parse().ok()?;
+    (v > -1.0 && v < 9_223_372_036_854_775_808.0).then(|| v.trunc().max(0.0) as u64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn str2chrpos_forms() {
+        let ok = [
+            ("1e3", 1000),
+            ("1E3", 1000),
+            ("1e+05", 100_000),
+            ("15e-1", 1),
+            ("1e-3", 0),
+            ("-0", 0),
+            ("-00", 0),
+            ("01e2", 100),
+            ("2e0", 2),
+            ("0e0", 0),
+            ("-0e5", 0),
+            ("-1e-3", 0),
+            ("1e18", 1_000_000_000_000_000_000),
+            ("9223372036854775807", MAX_COORD),
+        ];
+        for (s, v) in ok {
+            assert_eq!(parse_coord_str2chrpos(s.as_bytes()), Some(v), "{s}");
+        }
+        for s in ["-", "", "-1", "+1", " 1", "1e", "1e+", "e5", "-e5", "1e3x", "1.5e3", "1e19", "1e400", "-1e3", "0x10", "9223372036854775808"] {
+            assert_eq!(parse_coord_str2chrpos(s.as_bytes()), None, "{s}");
+        }
+    }
 
     /// The obvious implementation, to compare with.
     fn naive(s: &[u8]) -> Option<u64> {

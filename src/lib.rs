@@ -25,11 +25,15 @@
 #![warn(missing_docs)]
 
 pub mod chrom;
+pub mod fmt;
 pub mod genome;
 pub mod num;
+pub mod ops;
+pub mod par;
 pub mod parse;
 pub mod rec;
 mod scan;
+pub mod sort;
 pub mod text;
 
 pub use chrom::{ChromId, Chroms};

@@ -45,7 +45,8 @@ mmbt relies on it.
     `mmft::io::input::open`, which sniffs plain, gzip, BGZF, zstd or stdin and inflates BGZF and
     gzip on several threads, and for `mmft::Out`, the buffered writer that writes BGZF for
     `-o x.gz`.
-  - memchr, memmap2, rayon, itoa, anyhow; clap only with the `cli` feature.
+  - memchr, memmap2, itoa, anyhow; clap only with the `cli` feature. Threads are std scoped
+    threads (`par.rs`); rayon is not used.
   - Written here rather than taken from crates: a fast hasher for chromosome names, integer
     parsing, radix sort, `%g` float formatting, and a copy of libstdc++'s `std::sort` (see the
     section on matching bedtools).
@@ -58,18 +59,20 @@ src/chrom.rs        chromosome name interning (name -> u32 id), order tables
 src/genome.rs       .fai / chrom<TAB>len / FASTA with .fai
 src/text.rs         input text: mmap for plain files, chunked buffers for streams (via mmft)
 src/parse/          bed.rs (BED3-12, bedGraph), gff.rs (GFF3/GTF), vcf.rs, paf.rs, region.rs, cols.rs
-src/num.rs          integer parsing (SWAR), %g formatting
+src/num.rs          integer parsing (SWAR), str2chrPos forms
+src/fmt.rs          %g formatting (printf / iostream setprecision)
 src/scan.rs         tab/newline bitmasks, 64 bytes at a time (SSE2; SWAR elsewhere)
 src/rec.rs          Rec (32 bytes) and Recs (records in per-thread segments)
-src/sort.rs         LSD radix sort on starts; libstdc++ introsort copy for tie order
+src/sort.rs         LSD radix sort on starts; libstdc++ introsort and priority_queue copies
 src/index.rs        per-chromosome interval index for unsorted inputs (in-house)
 src/sweep.rs        sorted merge-join, checking sort order as it reads
 src/bins.rs         bedtools' UCSC bin numbers, to reproduce its hit order
 src/par.rs          batch pipeline: parallel workers, output written back in input order
-src/ops/            sort, merge, intersect/join/filter/count, subtract, complement, coverage,
-                    closest, window, windows (makewindows), slop, flank, cluster, jaccard
-src/cmd/            clap definitions, one file per command (cli feature)
+src/ops/            sort, merge (+ colops: -c/-o operations); to come: intersect/join/filter/count,
+                    subtract, complement, coverage, closest, window, windows, slop, flank, cluster, jaccard
+src/main.rs         clap definitions (one file while there are few commands)
 tests/bedtools.rs   differential tests: each mmbt command against its bedtools command
+tests/difftest/     their case generator and runner (also used by examples/fuzz_bedtools.rs)
 benches/            bq benchmark scripts and result TSVs (no criterion; hyperfine on real data)
 ```
 
@@ -181,20 +184,44 @@ do), and the benchmarks run on the farm's real nodes.
 
 ## BED input rules (bedtools 2.31.1, probed 2026-12-06)
 
-Probed with `merge`, `intersect -wa` and `sort` on small files. The parser follows the first two,
-which use bedtools' newer reader; `sort` uses the older one, and differs as noted.
+Probed with `merge`, `intersect -wa` and `sort` on small files, and read in the 2.31.1 source.
+bedtools has two readers. `merge`, `intersect` and most commands use the newer one
+(`FileRecordMgr`); `sort` uses the older one (`BedFile`). mmbt's parser takes a `HeaderRule`
+(`New` or `Old`) and follows whichever reader the command's bedtools counterpart uses.
 - Columns are split on single tabs only. Spaces inside a column are kept (`a b` as a name).
-- Empty lines, and header lines anywhere in the file, are skipped. Header lines follow
-  `isHeaderLine`: a first byte of `#`, `>` or `!`; `track` or `browser` in any case; `chrom` or
-  `chr` followed by whitespace and then a non-digit. A comment indented by spaces is an error.
-- A `\r` before the newline is dropped from the output. A missing final newline is fine.
-- Leading zeros are accepted, and the coordinates are printed without them (`01` prints as `1`).
-- Errors: `+1`, `-1`, ` 1`; end before start; fewer than 3 columns; a line with a different number
-  of columns from the first record; an empty column (`\t\t`, or a trailing tab). `sort` alone
-  accepts a trailing tab and drops it: a divergence to settle when `sort` is built.
+- Header lines, newer reader: the x86_64 build's `isHeaderLine`, not the generic one in the
+  source. A first byte of `#`, `>` or `!` makes a header. Otherwise the line must be longer than 4
+  bytes, and then: `chrom` followed by whitespace; `chr`, a space and a digit (so `chr 1 ...` is a
+  header, while `chr\t1` never is); or a prefix of `browser`, `track` or `visibility` in any case.
+  Header lines are skipped anywhere in the file.
+- Header lines, older reader (`sort`): lines starting with `#`, `browser` or `track`, case
+  sensitive. `chr 1` and `chrom\t1\t2` are records there.
+- `--header` prints the leading header: empty lines at the very start are skipped, then the run of
+  header lines up to the first other line. It is printed even when the file has no records. The
+  older reader keeps a `\r` in it.
+- Blank lines: an empty or whitespace-only line makes the newer reader return "no record", which
+  `merge` treats as the end of the input for the interval it is building. So a blank line splits a
+  merged interval (the record after it carries an `after_blank` flag). bedtools' type checker
+  errors on such lines among the first data lines and skips them further on; mmbt skips them
+  everywhere. `sort` refuses any whitespace-only line ("less than 3 columns"); mmbt sorts the
+  file and skips them.
+- All trailing `\r` are dropped before a line is read. A missing final newline is fine.
+- Coordinates: digits, with leading zeros (`01` prints as `1`). The newer reader goes through
+  `str2chrPos`, so `-0` and forms with an exponent (`1e3`, `2.5E3`, read with `strtod` and
+  truncated) are coordinates too; mmbt accepts the same. Errors: `+1`, `-1`, ` 1`, a bare `-`;
+  end before start; fewer than 3 columns; a line with a different number of columns from the
+  first record; an empty column (`\t\t`, or a trailing tab).
 - Coordinates above 2^32 are fine. A zero-length interval `chr1 5 5` does not overlap `10-20`.
-- Oddity, left for later: a chromosome name containing a space (`chr 1`) is silently dropped by
-  `merge` and `intersect`, but kept by `sort`. mmbt keeps it for now.
+
+Deliberate divergences: inputs bedtools refuses, or reads in a way that depends on where in the
+file a line is, which mmbt reads one way. Every input bedtools accepts gives the same output.
+- `sort`: a trailing tab or empty last column (bedtools sort drops it; mmbt errors, as the newer
+  reader does); exponent coordinates (bedtools sort's `stoll` reads `1e3` as 1; mmbt errors);
+  whitespace-only lines (bedtools errors; mmbt skips them); a 12-column file whose first record
+  has non-numeric columns 7 and 8 (bedtools sort crashes in `stoll`; mmbt sorts it).
+- Blank or whitespace-only lines among the first data lines (bedtools errors; mmbt skips them).
+- When bedtools fails, mmbt fails too, but writes nothing: it checks the whole input before
+  writing. bedtools may have flushed a header and part of its 16 KB output buffer by then.
 
 ## Matching bedtools: what the source shows (2.29.1, to confirm on 2.31.1)
 
@@ -223,17 +250,58 @@ which use bedtools' newer reader; `sort` uses the older one, and differs as note
   to match.
 - **Strand:** an unknown strand (`.` or missing) is never the same as, or opposite to, another
   strand under `-s`/`-S`.
-- **Number formatting:** summaries such as `merge -o mean` print with C++ `setprecision(5)`
-  (`-prec` changes it), which is `%.5g`. Rust has no `%g`, so `num.rs` implements it exactly:
-  exponent switch, trailing zeros, rounding. Other commands use other precisions; each is recorded
-  when its command is built.
+- **Number formatting:** summaries such as `merge -o mean` print with C++
+  `setprecision(10)` (`-prec` changes it), which is `%.10g`; `distinct_sort_num` uses the stream
+  default, 6. Rust has no `%g`, so `fmt.rs` implements it: exact conversion through
+  `{:.*e}` (ties to even, as glibc), plus two fast paths that give the same bytes. Whole numbers
+  go through itoa. For precisions up to 15 and normal numbers, the shortest round-trip digits are
+  rounded instead, except when the digit after the cut is a lone 5. A test checks the fast paths
+  against the exact one on 200,000 values at 12 precisions; this made `merge -o sum` 3.5x faster.
 - **Records are printed field by field, not copied:** bedtools parses the fields and prints them
   again joined by tabs, so `0100` comes back as `100`. mmbt copies the original line when the
   parser has found it canonical; otherwise it prints the line the way bedtools does. Tests cover
   CRLF, trailing tabs, spaces as separators, leading zeros and `+` signs.
-- To do as each command is built: `closest` ties and `-D` reference frames, the order of
-  `merge -o collapse`/`distinct`, `coverage` output precision, and `jaccard`'s header and
-  precision.
+- To do as each command is built: `closest` ties and `-D` reference frames, `coverage` output
+  precision, and `jaccard`'s header and precision.
+
+## sort and merge: how they match bedtools 2.31.1
+
+- **sort** (`ops/sort.rs`): records are grouped by chromosome (counting scatter), and each
+  chromosome is ordered by start in parallel, largest first. A chromosome already in order is
+  left as it is; otherwise a radix sort on `start << 32 | index` runs, and if a tie group holds
+  lines that differ, `sort::std_sort` (the libstdc++ introsort copy) reruns from input order on
+  starts only, so ties land where bedtools puts them. Zero-length records sort by their written
+  start. Chromosomes come out in byte order, or in `-g` order (a missing chromosome is an
+  error). Output is formatted in 64K-record pieces on all threads and written in order
+  (`par::ordered`).
+- **merge** (`ops/merge.rs`): one sequential pass checks the sort order (a chromosome may not
+  come back; starts may not go down, compared as written) and notes cut points at group starts
+  about 64K records apart. The pieces are then merged and printed in parallel. Zero-length
+  records count as `[s-1, e+1)` when joining; a record joins if its start is at most the group's
+  end plus `-d`. A group of one prints its record's coordinates, a larger group the first
+  record's widened start and the largest widened end. `-S +/-` merges one strand; records of
+  the other strand still close a group when they are past it.
+- **merge -s** runs bedtools' own procedure (`FileRecordMergeMgr::getNextRecord`): three priority
+  queues (forward, reverse, unknown) ordered by chromosome name, widened start and widened end,
+  a "no record" for each blank line, and unknown-strand records dropped. That fixes the order
+  of the output, which is not sorted. It runs on one thread.
+- **Strands exist** only if the first record says so: 6 or more columns with `+`, `-`, `.` or
+  `*` in column 6. With 4 or 5 columns and a numeric last column, a stranded merge is an error
+  (bedtools reads the file as bedGraph-like).
+- **Column operations** (`ops/colops.rs`, bedtools' `KeyListOps`): values are the column's text.
+  Numeric operations accept what `isNumeric` accepts (digits, `+-.eE`, at least one digit) and
+  read it with `atof`; anything else is NaN, prints as `.`, and gives a warning naming the first
+  such value. `mean`, `stdev` and `sstdev` divide by the count as a `float`. In `stdev` and
+  `sstdev`, `sum += diff * diff` is one fused multiply-add (`mul_add`): the reference binary (the
+  farm's spack build for x86_64_v3) has GCC's default `-ffp-contract=fast` fuse it. A bedtools
+  built for plain x86-64 (the 2.29.1 here has no FMA instructions) rounds twice, and can differ
+  in the last digit at `--prec` 15; at the default 10 that needs a value within about 1e-16 of a
+  rounding boundary. The LSF fuzz runs found this (7 of 400,000 cases, all at `-prec 15`). `median` sorts with `std::sort`. `mode` and
+  `antimode` walk a `std::map` in key order with strict comparisons. `distinct_only` puts the
+  delimiter before every key but the map's first, printed or not. `freqasc`/`freqdesc` sort by
+  count stably and print `value:count`. Columns and operations pair as bedtools pairs them (one
+  of either applies to all of the other; otherwise the counts must match). An empty result
+  adds no tab.
 
 ## Command line
 
@@ -257,13 +325,15 @@ Positional inputs, one command per output mode, and the same flags everywhere.
 
 Shared flags: `-g/--genome` (a `.fai`, a `chrom<TAB>len` file, or a FASTA with a `.fai`),
 `-s`/`-S` strand, `-f`/`-F`/`-r`/`-e` fractions, `-j` threads (default `$LSB_DJOB_NUMPROC`,
-else 8), `-o` (`.gz` writes BGZF), `--header`, `--sort-hits`, and sizes such as `10k`, as in
-mmft. Unlike bedder, a genome file is optional; it is needed only for chromosome order and
-lengths.
+else 8), `--output FILE` (`.gz` writes BGZF), `--header`, `--sort-hits`, and sizes such as `10k`,
+as in mmft. Unlike bedder, a genome file is optional; it is needed only for chromosome order and
+lengths. The output file has no short flag because `merge` (and later `groupby`-like commands)
+keep bedtools' `-c COLS -o OPS`; `--delim` and `--prec` are long only. `-d` takes sizes
+(`-d 1k`) and negative values.
 
-A hidden `--bedtools` flag prints the bedtools command that a given mmbt command matches. The
-differential tests run that command, so the mapping in this table is written down once and
-tested, not kept by hand in two places.
+The differential tests (`tests/difftest/mod.rs`) write each case's mmbt and bedtools command
+lines side by side, so the mapping in this table is tested. A hidden `--bedtools` flag that
+prints the matching bedtools command is still an option for later.
 
 ## From bedder-rs (quinlan-lab, v0.2.1, read 2026-12-06, not built)
 
@@ -317,9 +387,30 @@ What exists (`cargo test`, 28 unit tests plus doctests; `examples/fuzz_parse.rs`
   mutated BED texts must not panic or hang, and must parse the same in 1, 2, 3 and 7 parts. On
   2026-12-06, 4 seeds × 50,000 cases: 0 failures (about 46% of cases parse, 54% are errors).
 
+Differential tests against bedtools 2.31.1 (`tests/bedtools.rs`; the generator is in
+`tests/difftest/mod.rs`, shared with `examples/fuzz_bedtools.rs` for long LSF runs). Each case
+writes a random BED file and runs the same invocation in both. Both must succeed with identical
+stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOLS` names it);
+`MMBT_DIFF_CASES` sets the number of cases (default 300 per command).
+- `merge`: sorted files of 1-4,000 records on 1-5 chromosomes with heavy ties, zero-length
+  records, 3-12 columns, CRLF, headers, comments and blank lines among the records, leading
+  zeros and exponent coordinates, numeric and odd score values, sometimes two records swapped
+  (the sort check). Options: `-d` (-10 to 29), `-s`, `-S +/-`, `--header`, 1-3 columns with all
+  23 operations, `--delim`, `--prec`.
+- `sort`: unsorted files of the same kinds, with `-g` (names, or `.fai`-like, given to bedtools as
+  `-g` or `-faidx`) and `--header`.
+- Fixed cases for each rule found by probing, and one test for an input mmbt accepts where
+  bedtools refuses.
+- On 2026-12-06: 2,000 cases per command, 0 differences (merge: 1,512 with output, 254 empty on
+  both sides, 234 failed on both; sort: 2,000 with output).
+- Long runs: `examples/fuzz_bedtools.rs` as LSF arrays (submit from Lustre: /software is
+  read-only on compute nodes, so jobs there lose their logs). Merge: the first 400,000 cases
+  found the `stdev` FMA difference above, now a fixed case in `tests/bedtools.rs`. After the
+  fix, on 2026-12-06: merge 8 × 50,000 new cases, 0 differences (308,899 with output, 46,316
+  empty on both sides, 44,785 failed on both); sort 6 × 50,000 cases, 0 differences.
+
 Still to come, as the brief says, with the `testing` skill:
-- Differential tests against bedtools 2.31.1 (`tests/bedtools.rs`, as mmst's `tests/samtools.rs`)
-  for every command and flag combination, on generated and real inputs.
+- Differential tests for the commands still to be built, and on real inputs.
 - Property tests with seeded random intervals: the index and sweep paths agree, 1 and N threads
   agree, radix plus fallback sort equals the libstdc++ copy, merge is idempotent,
   complement(complement(A)) = merge(A), subtract(A, A) is empty.
@@ -331,7 +422,10 @@ Still to come, as the brief says, with the `testing` skill:
 1. **Done 2026-12-06:** crate skeleton, `Chroms`, genome file, text layer, the BED parser (bitmask
    scan, SWAR numbers, run-cached chromosome lookup, renumber flag), its fuzz target, and a
    rough parse-only timing (performance log above).
-2. `sort` (radix plus libstdc++ copy) and `merge`, with differential tests.
+2. **Done 2026-12-06 (branch `sort-merge`):** `sort` (radix plus the libstdc++ copy) and
+   `merge` (all of `-d`, `-s`, `-S`, `-c/-o` with 23 operations, `--delim`, `--prec`,
+   `--header`), with differential tests. The benchmark against bedtools is
+   `benches/sort_merge.sh`; its first results go in `benches/results/` and the log above.
 3. Index, sweep and bin order; `intersect`, `join`, `filter` and `count` on both paths, with
    differential and property tests.
 4. A benchmark job against bedtools and bedder; settle the tree vs AIList and the u32

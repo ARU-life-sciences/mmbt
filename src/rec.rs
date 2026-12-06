@@ -21,6 +21,7 @@ const STRAND_PLUS: u64 = 1 << OFF_BITS;
 const STRAND_MINUS: u64 = 2 << OFF_BITS;
 const ZERO_LEN: u64 = 4 << OFF_BITS;
 const RENUMBER: u64 = 8 << OFF_BITS;
+const AFTER_BLANK: u64 = 16 << OFF_BITS;
 
 /// One interval: 0-based half-open `[start, end)` on `chrom`, and the
 /// byte range of its line in the input text (without the line end or a
@@ -108,6 +109,23 @@ impl Rec {
         self.pos & RENUMBER != 0
     }
 
+    /// Whether a blank line (empty, or only whitespace) comes between
+    /// this record and the one before it in the file. bedtools' newer
+    /// reader returns "no record" for such a line, and `merge` takes that
+    /// as the end of the input for the interval it is building, so a blank
+    /// line splits a merged interval.
+    #[inline(always)]
+    pub fn after_blank(&self) -> bool {
+        self.pos & AFTER_BLANK != 0
+    }
+
+    /// The same record, marked as coming after a blank line.
+    #[inline(always)]
+    pub fn with_after_blank(mut self) -> Rec {
+        self.pos |= AFTER_BLANK;
+        self
+    }
+
     /// Length in bases.
     #[inline(always)]
     pub fn bases(&self) -> u64 {
@@ -157,6 +175,19 @@ impl Recs {
     pub fn to_vec(&self) -> Vec<Rec> {
         self.segs.concat()
     }
+
+    /// Records `lo..hi` in file order.
+    pub fn range(&self, lo: usize, hi: usize) -> impl Iterator<Item = &Rec> + '_ {
+        let mut base = 0;
+        self.segs
+            .iter()
+            .filter_map(move |s| {
+                let (a, b) = (base, base + s.len());
+                base = b;
+                (lo < b && hi > a).then(|| &s[lo.max(a) - a..hi.min(b) - a])
+            })
+            .flatten()
+    }
 }
 
 impl std::ops::Index<usize> for Recs {
@@ -188,5 +219,8 @@ mod tests {
         assert_eq!((r.strand(), r.zero_len(), r.renumber(), r.bases()), (Strand::Plus, false, false, 8));
         let r = r.with_chrom(ChromId(7));
         assert_eq!((r.chrom, r.strand(), r.off()), (ChromId(7), Strand::Plus, 0));
+        assert!(!r.after_blank());
+        let r = r.with_after_blank();
+        assert!(r.after_blank() && r.strand() == Strand::Plus && r.off() == 0 && !r.renumber());
     }
 }
