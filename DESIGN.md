@@ -374,6 +374,31 @@ the parser loop, plus page faults on the mapped input and the record vectors. Ne
 measured only in a job: processing a line from its masks in one step, rather than one separator
 at a time, and AVX2 masks.
 
+### sort and merge against bedtools 2.31.1 (2026-12-06)
+
+`benches/sort_merge.sh` in bq job 103612 (node-13-25, 6 cores; the node's load average was
+about 220, so single runs vary). Mean of 3 runs after a warm-up; peak memory in MB. Every mmbt
+output was byte-identical to bedtools'. synth: 10M random BED6 lines (388 MB). dust: 14,254,628
+`mmft dust` intervals of the Adonis annua assembly (438 MB, 7,367 sequences). Results:
+`benches/results/sort_merge.2026-12-06.tsv`.
+
+| task | bedtools | mmbt 1 thread | mmbt 6 threads | memory: bedtools / mmbt |
+|---|---|---|---|---|
+| sort synth (GNU sort -k1,1 -k2,2n, 6 threads: 15.5 s) | 26.1 s | 5.0 s | 1.6 s | 3,972 / 1,084 |
+| sort dust, shuffled (GNU sort: 15.3 s) | 50.1 s | 5.5 s | 2.1 s | 4,554 / 1,437 |
+| merge synth | 7.3 s | 2.0 s | 0.62 s | 5 / 690 |
+| merge synth `-c 5,4 -o mean,collapse` | 21.1 s | 3.6 s | 1.1 s | 5 / 698 |
+| merge synth `-s -c 6 -o count` | 10.8 s | 3.4 s | 2.2 s | 5 / 987 |
+| merge dust | 12.0 s | 2.5 s | 0.92 s | 6 / 882 |
+| merge dust `-d 100 -c 1 -o count` | 18.4 s | 3.3 s | 1.1 s | 6 / 878 |
+
+mmbt is 3-9x faster on one thread and 5-23x on six. `merge -s` gains least from threads: only
+its parsing runs in parallel, the three-queue simulation does not. Memory is the cost: bedtools
+merge streams in a few MB, while mmbt holds the input text (mapped) and 32 bytes per record,
+about 70 bytes per input line here. A streaming merge (parse a chunk, merge, print, repeat) would
+bring that down to a constant and is the obvious next step if inputs of hundreds of millions of
+lines matter; sort needs the whole input in any case, and uses a quarter of bedtools' memory.
+
 ## Testing
 
 What exists (`cargo test`, 28 unit tests plus doctests; `examples/fuzz_parse.rs`):
