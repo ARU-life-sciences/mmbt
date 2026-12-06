@@ -1,0 +1,54 @@
+[package]
+name = "mmbt"
+version = "0.1.0"
+authors = ["Max Brown <max.carter-brown@aru.ac.uk>"]
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "A minimal, fast interval toolkit with bedtools-identical output, and its parsers as a library."
+keywords = ["bed", "intervals", "bedtools", "genomics", "bioinformatics"]
+categories = ["command-line-utilities", "science", "parser-implementations"]
+documentation = "https://docs.rs/mmbt"
+repository = "https://github.com/ARU-life-sciences/mmbt"
+# all that goes to crates.io, whatever else is in the working tree
+include = ["/src", "/tests", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+
+[dependencies]
+anyhow = "1.0.94"
+clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"], optional = true }
+itoa = "1.0"
+memchr = "2.7"
+memmap2 = "0.9"
+# decompression (plain, gzip, BGZF, zstd; sniffed) and the buffered/BGZF writer
+mmft = { version = "0.6.2", default-features = false }
+
+[features]
+default = ["cli", "zstd"]
+# the mmbt command (the library alone needs none of this)
+cli = ["dep:clap"]
+# reading zstd input (libzstd, built from C)
+zstd = ["mmft/zstd"]
+
+[[bin]]
+name = "mmbt"
+path = "src/main.rs"
+required-features = ["cli"]
+
+[package.metadata.docs.rs]
+no-default-features = true
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = "line-tables-only"
+
+# release speed, but panics unwind (so the fuzzers can catch and count
+# them) and overflow checks and debug assertions are on
+[profile.fuzz]
+inherits = "release"
+panic = "unwind"
+overflow-checks = true
+debug-assertions = true
+lto = "thin"
+codegen-units = 16

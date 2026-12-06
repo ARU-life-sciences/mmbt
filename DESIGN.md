@@ -1,0 +1,341 @@
+# mmbt design
+
+mmbt is a minimal, fast interval toolkit, a library with a command, in the mm* family (mmft,
+mmst, mmkt). The brief is `~/hub/handovers/interval-library.md`; that file calls the project
+`mmit`, and everything in it applies here unless this document says otherwise.
+
+## Decisions (2026-12-06)
+
+- Name **mmbt**. GitHub remote under **ARU-life-sciences** (not created yet).
+- **Performance comes first.** Aggressively optimised, measured at every step (see "Performance
+  plan").
+- **A cleaner command line than bedtools, with byte-identical output.** Every mmbt command
+  corresponds to one bedtools 2.31.1 invocation, and its output must match that invocation's byte
+  for byte.
+- **Hit order:** mmbt always prints bedtools' default (unsorted, bin-ordered) order, whichever
+  internal path runs, so `mmbt intersect A B` equals `bedtools intersect -a A -b B`.
+  `--sort-hits` gives `-sortout` order.
+- **`intersect` is split** into `intersect`, `join`, `filter` and `count` (table below).
+- **In-house code.** No third-party interval or format crates (no coitrees, noodles or
+  rust-htslib), and no Python or Lua: no pyo3 and no build-time Python. The user's own mmft is
+  used for decompression and output. General-purpose crates stay: memchr, memmap2, rayon, itoa,
+  anyhow, and clap for the command.
+- Parquet output in **v0.2**. Tabix/CSI random access: the user is handling it separately (it is
+  not in mmst, whose `index.rs` covers CRAI only).
+
+## Reference implementation
+
+bedtools **2.31.1**, from `module load bedtools2-2.31.1/python-3.10.10`, a native spack build
+that sees every path. Prefer it over the container module (`bedtools/2.31.1--hf5e1c6e_1`).
+**Call it as `command bedtools`** (or by its full path): the shell profile aliases `bedtools` to
+the 2.29.1 build in `/software/team301/bedtools2`, and the alias wins over the module's PATH.
+The source in `/software/team301/bedtools2/src` is 2.29.1, and the semantics below were read from
+it. Each behaviour taken from that source has to be confirmed against 2.31.1 by a test before
+mmbt relies on it.
+
+## Crate
+
+- `mmbt`, a library first, with the binary behind the `cli` feature (clap 4 derive). Edition
+  2024, rust-version 1.88, MIT.
+- Release profile: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`,
+  `debug = "line-tables-only"`. A `fuzz` profile inherits release, with `panic = "unwind"`,
+  `overflow-checks` and `debug-assertions`. cargo-dist is configured as in mmft.
+- Dependencies:
+  - `mmft = { version = "0.6", default-features = false, features = ["zstd"] }` for
+    `mmft::io::input::open`, which sniffs plain, gzip, BGZF, zstd or stdin and inflates BGZF and
+    gzip on several threads, and for `mmft::Out`, the buffered writer that writes BGZF for
+    `-o x.gz`.
+  - memchr, memmap2, rayon, itoa, anyhow; clap only with the `cli` feature.
+  - Written here rather than taken from crates: a fast hasher for chromosome names, integer
+    parsing, radix sort, `%g` float formatting, and a copy of libstdc++'s `std::sort` (see the
+    section on matching bedtools).
+
+Layout:
+
+```
+src/lib.rs          public API: Chroms, Genome, Rec, Strand, readers, Index, Sweep, ops
+src/chrom.rs        chromosome name interning (name -> u32 id), order tables
+src/genome.rs       .fai / chrom<TAB>len / FASTA with .fai
+src/text.rs         input text: mmap for plain files, chunked buffers for streams (via mmft)
+src/parse/          bed.rs (BED3-12, bedGraph), gff.rs (GFF3/GTF), vcf.rs, paf.rs, region.rs, cols.rs
+src/num.rs          integer parsing (SWAR), %g formatting
+src/scan.rs         tab/newline bitmasks, 64 bytes at a time (SSE2; SWAR elsewhere)
+src/rec.rs          Rec (32 bytes) and Recs (records in per-thread segments)
+src/sort.rs         LSD radix sort on starts; libstdc++ introsort copy for tie order
+src/index.rs        per-chromosome interval index for unsorted inputs (in-house)
+src/sweep.rs        sorted merge-join, checking sort order as it reads
+src/bins.rs         bedtools' UCSC bin numbers, to reproduce its hit order
+src/par.rs          batch pipeline: parallel workers, output written back in input order
+src/ops/            sort, merge, intersect/join/filter/count, subtract, complement, coverage,
+                    closest, window, windows (makewindows), slop, flank, cluster, jaccard
+src/cmd/            clap definitions, one file per command (cli feature)
+tests/bedtools.rs   differential tests: each mmbt command against its bedtools command
+benches/            bq benchmark scripts and result TSVs (no criterion; hyperfine on real data)
+```
+
+## Core types
+
+- `ChromId(u32)`. `Chroms` interns names once and holds two orders: the genome-file order (when
+  `-g` is given) and the byte-wise lexicographic order, which is the order of bedtools'
+  `std::map<string>` and what its `-sorted` expects without `-g` (to confirm).
+- Coordinates are `u64` in the API, 0-based and half-open. bedtools uses `int64_t`. Inside the
+  index and the sorts, a chromosome whose largest end fits in u32 is stored as u32, which halves
+  the memory traffic. This is a benchmark experiment: keep it only if it measurably helps.
+- `Rec { chrom: ChromId, start: u64, end: u64, strand: Strand, zero_len: bool, line: Span }`.
+  `Span` is an offset and length into the input text, so the original line is never copied.
+  Other columns (name, score, the columns `-c` names) are parsed from the line only when an
+  operation asks for them.
+- The input text is a memory map for a plain regular file (every record borrows from it), and
+  4 MiB chunks cut at a newline for compressed input or stdin. The side that is indexed (B) is
+  decompressed into a single buffer and kept, because its lines are printed.
+- Parsers turn the text into `Rec`s: BED and bedGraph (memchr on tabs), GFF3 and GTF (1-based to
+  0-based, with type and attribute filters), VCF (`POS-1` to `POS-1+len(REF)`), PAF (query or
+  target side), `chr:s-e` regions, and `--cols C,S,E[,STRAND]` with `--one-based`. Header, track,
+  browser and `#` lines are skipped and kept for `--header`. Every error gives the file name and
+  line number.
+
+## Performance plan
+
+The target is the fastest correct tool on the farm's real inputs: faster than bedtools and
+bedder in wall time, at lower or equal peak memory, on 1 thread and on 8. Every claim comes from
+a `bq` benchmark job.
+
+**No per-record overhead.** No allocation, `Arc`, `Mutex`, `String` or `Box<dyn ...>` per
+record anywhere in a hot loop. Records are plain `Copy` structs in flat vectors. Formats are
+dispatched once per batch, as generic code, never once per record. With nothing allocated per
+record, the allocator should not matter; mimalloc is considered only if a profile shows
+allocator time.
+
+**Parsing (the floor for every command).**
+- Plain files are memory-mapped and parsed in place. Lines are found with memchr (SIMD), and
+  fields with memchr on tabs within the line.
+- Integers are parsed with SWAR (eight digits at a time), with overflow and sign checks kept off
+  the fast path.
+- Chromosome lookup is cached by run: compare the name with the previous line's name first (one
+  memcmp on sorted input, the common case), and hash only when it changes. The hash map uses an
+  in-house FxHash-style hasher over the name bytes.
+- Checks for whether a line is canonical (single tabs, no CR, no leading zeros or `+`) are made
+  in the same pass, so most lines can be printed by copying their bytes.
+
+**Parallel loading of B (index path) and of single-input commands.** The map is split into one
+chunk per thread, at newlines. Each worker parses its chunk into its own vectors, using local
+chromosome ids. The local ids are then mapped to global ones, and records are scattered into
+per-chromosome arrays laid out as separate start, end and id columns. Streams (gzip, zstd, stdin)
+are decompressed by mmft on its own threads, and the chunks it produces go to the same workers.
+
+**The A side needs no interning.** A's chromosome names are only looked up in B's table, which
+is read-only by then. That makes the whole A pipeline embarrassingly parallel: one worker takes a
+batch of about 64k lines and parses, queries, filters and formats it into its own output buffer.
+The calling thread only writes finished buffers in batch order (`src/par.rs`, like mmft's
+`par::ordered`), so the output is byte-identical whatever the thread count.
+
+**Index.**
+- Per chromosome, B is sorted by start (radix sort) into separate start and end columns, with an
+  implicit augmented interval tree on top (cgranges/IITree layout: max end per subtree, no
+  pointers).
+- Challenger: AIList (Feng et al. 2019), which splits off long intervals and is usually faster
+  when nesting is heavy. Both are written in-house, and the benchmark decides.
+- Chromosomes with fewer than about 32 intervals are scanned linearly.
+- When A turns out to be sorted (checked as it is read), each worker keeps a cursor and gallops
+  forward from the previous query instead of descending the tree from the root. That gives
+  sweep-like O(1) amortised queries without giving up parallelism.
+
+**Sweep path.** It is for when memory matters: B larger than RAM, or both inputs streamed. It
+keeps a start-sorted queue of active B intervals. Like bedder, it counts expired entries trapped
+behind a long live interval and compacts the queue when there are too many, so one
+chromosome-long interval cannot make the queue grow without limit. Memory-mapped sorted files are
+split at chromosome boundaries, found by binary search over the lines, and the chromosomes are
+swept in parallel. Which path runs is decided automatically (sortedness, sizes, `--sorted`,
+`--memory`); the output does not depend on it.
+
+**Hit order.** The bedtools bin key (level, bin, B record number) is computed only for A records
+with more than one hit, and those few hits are sorted with an insertion sort.
+
+**Sorting.** Each chromosome gets an LSD radix sort on start (u32 or u64 keys), in parallel
+across chromosomes. A linear scan then finds groups of tied starts. If every tie group is empty or
+holds identical lines, the result is final, because any sort would print the same bytes. Otherwise
+that chromosome is sorted again with the libstdc++ `std::sort` copy, from input order, to
+reproduce bedtools' tie order exactly. Only chromosomes with real ties pay for it.
+
+**Output.**
+- Canonical lines are copied as bytes, and numbers are written with itoa or our `%g`.
+- Per-batch buffers go to `mmft::Out`, which writes BGZF on several threads when the output name
+  ends in `.gz`.
+- A broken pipe ends the program quietly.
+
+**SIMD and portability.** Release binaries must run on any x86_64 and aarch64 machine, so there
+is no `target-cpu=native`. SIMD kernels use runtime feature detection (as memchr and zlib-rs
+do), and the benchmarks run on the farm's real nodes.
+
+**How we measure.**
+- `hyperfine -w 1 -r 5`, in one `bq` job on one node, with binaries frozen. It reports medians
+  and peak RSS (`/usr/bin/time -v`) for mmbt, bedtools 2.31.1 and bedder.
+- bedder is benchmarked only through its prebuilt `bedder-static-linux-x86_64` release binary,
+  never built.
+- Inputs are on Lustre: irx tables, mmft dust BEDs, RepeatMasker `.out` files, an Ensembl GFF3,
+  and a large random set covering the extremes (1M scaffolds, chromosome-long intervals, heavy
+  nesting).
+- Profiles come from `perf` (or another sampling profiler) where it is available.
+- An optimisation is kept only if the golden harness still passes and the benchmark improves,
+  and the results TSV is committed alongside it.
+
+## BED input rules (bedtools 2.31.1, probed 2026-12-06)
+
+Probed with `merge`, `intersect -wa` and `sort` on small files. The parser follows the first two,
+which use bedtools' newer reader; `sort` uses the older one, and differs as noted.
+- Columns are split on single tabs only. Spaces inside a column are kept (`a b` as a name).
+- Empty lines, and header lines anywhere in the file, are skipped. Header lines follow
+  `isHeaderLine`: a first byte of `#`, `>` or `!`; `track` or `browser` in any case; `chrom` or
+  `chr` followed by whitespace and then a non-digit. A comment indented by spaces is an error.
+- A `\r` before the newline is dropped from the output. A missing final newline is fine.
+- Leading zeros are accepted, and the coordinates are printed without them (`01` prints as `1`).
+- Errors: `+1`, `-1`, ` 1`; end before start; fewer than 3 columns; a line with a different number
+  of columns from the first record; an empty column (`\t\t`, or a trailing tab). `sort` alone
+  accepts a trailing tab and drops it: a divergence to settle when `sort` is built.
+- Coordinates above 2^32 are fine. A zero-length interval `chr1 5 5` does not overlap `10-20`.
+- Oddity, left for later: a chromosome name containing a space (`chr 1`) is silently dropped by
+  `merge` and `intersect`, but kept by `sort`. mmbt keeps it for now.
+
+## Matching bedtools: what the source shows (2.29.1, to confirm on 2.31.1)
+
+- **Hit order without `-sorted` follows bedtools' bins, not position.** `BinTree::getHits` walks
+  8 bin levels from finest to coarsest (first shift 14, next shift 3, offsets
+  `_binOffsetsExtended`; the 32678 written there, not 32768, is copied as is). At each level it
+  walks bins in ascending order, and within a bin it keeps B's file order. `-sortout` sorts the
+  hits instead.
+- **`sort` ties are unspecified.** `bedtools sort` puts each chromosome's records in a vector in
+  input order and calls `std::sort` with `sortByStart`. That compares the start only, plus one for
+  zero-length intervals (`bedFile.cpp`), with no tie-break and no stable sort. Records with the
+  same start therefore come out in the order libstdc++'s introsort leaves them: threshold 16,
+  median of three, unguarded partition, heapsort at depth 2·log2(n), then the final insertion
+  sort. mmbt reproduces that algorithm for chromosomes with real ties (see "Sorting" above).
+  Chromosomes come out in `std::map` order, which is byte-wise, or in `.fai` order with `-faidx`.
+- **Zero-length intervals** (`start == end`) are widened to `[start-1, end+1)` when parsed
+  (`Record::adjustZeroLength`) and narrowed back for output (`undoZeroLength`). This widening
+  affects overlap tests, overlap base counts and fractions. mmbt keeps the original coordinates
+  plus a `zero_len` flag and widens only inside the overlap test, matching bedtools where it
+  reports. A start of 0 gives -1, so it has to be handled.
+- **Touching intervals** (`minEnd == maxStart`) do not overlap unless one of them has zero length
+  (`Record::sameChromIntersects`).
+- **`-f`/`-F`/`-r` fractions use `float` (f32)**, not exact arithmetic:
+  `(float)overlap / (float)len >= f`, with `f` itself parsed into a float. The brief's "integer
+  arithmetic" would differ from bedtools near the boundary, so mmbt does the same f32 arithmetic
+  to match.
+- **Strand:** an unknown strand (`.` or missing) is never the same as, or opposite to, another
+  strand under `-s`/`-S`.
+- **Number formatting:** summaries such as `merge -o mean` print with C++ `setprecision(5)`
+  (`-prec` changes it), which is `%.5g`. Rust has no `%g`, so `num.rs` implements it exactly:
+  exponent switch, trailing zeros, rounding. Other commands use other precisions; each is recorded
+  when its command is built.
+- **Records are printed field by field, not copied:** bedtools parses the fields and prints them
+  again joined by tabs, so `0100` comes back as `100`. mmbt copies the original line when the
+  parser has found it canonical; otherwise it prints the line the way bedtools does. Tests cover
+  CRLF, trailing tabs, spaces as separators, leading zeros and `+` signs.
+- To do as each command is built: `closest` ties and `-D` reference frames, the order of
+  `merge -o collapse`/`distinct`, `coverage` output precision, and `jaccard`'s header and
+  precision.
+
+## Command line
+
+Positional inputs, one command per output mode, and the same flags everywhere.
+
+| mmbt | bedtools 2.31.1 |
+|---|---|
+| `mmbt sort F [-g G]` | `sort -i F [-g G / -faidx G]` |
+| `mmbt merge F [-d N] [-s] [-c 5 -o mean]` | `merge -i F ...` |
+| `mmbt intersect A B` (the overlapping part of A) | `intersect -a A -b B` |
+| `mmbt join A B [--bp] [--keep-unmatched]` | `intersect -wa -wb` / `-wo` / `-loj` / `-wao` |
+| `mmbt filter A B [--invert]` | `intersect -u` / `-v` |
+| `mmbt count A B` | `intersect -c` |
+| `mmbt subtract A B [--whole]` | `subtract` / `-A` |
+| `mmbt complement F -g G` | `complement -i F -g G` |
+| `mmbt coverage A B` | `coverage -a A -b B` |
+| `mmbt closest A B [-d] [-t first]` | `closest` |
+| `mmbt window A B -w 1k` | `window` |
+| `mmbt windows -g G -W 10k [-s 5k]` (as in `mmft windows`) | `makewindows` |
+| `mmbt slop`, `flank`, `cluster`, `jaccard` | same names |
+
+Shared flags: `-g/--genome` (a `.fai`, a `chrom<TAB>len` file, or a FASTA with a `.fai`),
+`-s`/`-S` strand, `-f`/`-F`/`-r`/`-e` fractions, `-j` threads (default `$LSB_DJOB_NUMPROC`,
+else 8), `-o` (`.gz` writes BGZF), `--header`, `--sort-hits`, and sizes such as `10k`, as in
+mmft. Unlike bedder, a genome file is optional; it is needed only for chromosome order and
+lengths.
+
+A hidden `--bedtools` flag prints the bedtools command that a given mmbt command matches. The
+differential tests run that command, so the mapping in this table is written down once and
+tested, not kept by hand in two places.
+
+## From bedder-rs (quinlan-lab, v0.2.1, read 2026-12-06, not built)
+
+bedder is a general sweep over any number of sorted streams, with user-defined columns written
+in Python.
+- **Taken:**
+  - Compacting the sweep queue when a long interval traps expired entries
+    (`COMPACTION_THRESHOLD`).
+  - The idea of seeking ahead in indexed B files when A is sparse, for later, with tabix.
+  - Its edge-case tests as a checklist: bookended intervals, an interval beyond the chromosome
+    end, out-of-order input, zero-length intervals, and `closest` at a chromosome boundary, with
+    too few intervals, or with all intervals before.
+- **Avoided:**
+  - Python built in (pyo3 is a required dependency, configured at build time).
+  - rust-htslib built statically with curl, and noodles.
+  - An `Arc<Mutex<Position>>` per interval, `Box<dyn PositionedIterator>` streams, and a
+    `BinaryHeap` of positions.
+  - Chromosome names as strings on every record.
+  - A required genome file.
+
+## Performance log
+
+Single machine timings are rough (farm22-agentic1 is shared; load 8-15). Quotable numbers come
+from `bq` jobs. Input: a synthetic BED6 of 10M lines (503 MB), parsed with `mmbt parse`.
+
+| change | 1 thread | 8 threads | kept |
+|---|---|---|---|
+| baseline: memchr2 per separator, copied number fields | 1.22 s | 0.36 s | replaced |
+| 64-byte tab/newline bitmasks (SSE2; SWAR elsewhere) | 1.01 s | 0.35 s | yes |
+| numbers read as words in place; word compare of names | 0.96 s | 0.32 s | yes |
+| `MADV_HUGEPAGE` on record buffers | 22 s (sys 21 s) | 3.4 s | **no**: THP `defrag=madvise` here compacts memory on every fault |
+| `MAP_POPULATE` on the input map | 1.1 s | 0.40 s | no gain |
+| records kept in per-thread segments (no concatenation copy) | 1.0 s | 0.31 s (sys 470 → 270 ms) | yes |
+
+`wc -l` on the same file takes 0.22 s. The remaining cost is about 64 ns of user time per line in
+the parser loop, plus page faults on the mapped input and the record vectors. Next candidates,
+measured only in a job: processing a line from its masks in one step, rather than one separator
+at a time, and AVX2 masks.
+
+## Testing
+
+What exists (`cargo test`, 28 unit tests plus doctests; `examples/fuzz_parse.rs`):
+- `parse::bed` against a deliberately naive parser (split on `\n` and `\t`) on 3,000 random and
+  corrupted texts, each parsed in 1, 2, 3 and 7 parts. It was checked to fail on a planted bug in
+  the leading-zero test.
+- Thread agreement: the same records, chromosome ids and first error (line and kind) at 1-8
+  threads on 4-5 MB texts.
+- `num::parse_coord` and `parse_coord_in` against `str::parse`, at every length up to 20 digits
+  and every offset; the SSE2 and SWAR masks against a byte loop.
+- `cargo build --profile fuzz --example fuzz_parse; target/fuzz/examples/fuzz_parse SEED ITERS`:
+  mutated BED texts must not panic or hang, and must parse the same in 1, 2, 3 and 7 parts. On
+  2026-12-06, 4 seeds × 50,000 cases: 0 failures (about 46% of cases parse, 54% are errors).
+
+Still to come, as the brief says, with the `testing` skill:
+- Differential tests against bedtools 2.31.1 (`tests/bedtools.rs`, as mmst's `tests/samtools.rs`)
+  for every command and flag combination, on generated and real inputs.
+- Property tests with seeded random intervals: the index and sweep paths agree, 1 and N threads
+  agree, radix plus fallback sort equals the libstdc++ copy, merge is idempotent,
+  complement(complement(A)) = merge(A), subtract(A, A) is empty.
+- The golden harness before every optimisation commit.
+- Parser fuzzing as LSF arrays.
+
+## Order of work
+
+1. **Done 2026-12-06:** crate skeleton, `Chroms`, genome file, text layer, the BED parser (bitmask
+   scan, SWAR numbers, run-cached chromosome lookup, renumber flag), its fuzz target, and a
+   rough parse-only timing (performance log above).
+2. `sort` (radix plus libstdc++ copy) and `merge`, with differential tests.
+3. Index, sweep and bin order; `intersect`, `join`, `filter` and `count` on both paths, with
+   differential and property tests.
+4. A benchmark job against bedtools and bedder; settle the tree vs AIList and the u32
+   experiment.
+5. The other v0.1 commands, one by one, each with its differential tests.
+6. v0.2: the irx × dust overlap summary, provenance, and Parquet. Tabix comes from the user's
+   separate work.
