@@ -41,6 +41,11 @@ fn is_stdin(path: Option<&Path>) -> bool {
     path.is_none_or(|p| p.as_os_str() == "-")
 }
 
+/// The path mmft takes: `-` for stdin.
+fn mmft_path(path: Option<&Path>) -> &Path {
+    path.unwrap_or(Path::new("-"))
+}
+
 impl Text {
     /// The text of `path` (`None` or `-` for stdin). A plain regular file
     /// is mapped (it must not be changed while it is read, as with any
@@ -66,7 +71,7 @@ impl Text {
                 }
             }
         }
-        let (mut src, _) = input::open(path, threads)?;
+        let (mut src, _) = input::open(mmft_path(path), threads)?;
         let mut v = Vec::new();
         src.read_to_end(&mut v)
             .with_context(|| format!("cannot read {}", display_name(path)))?;
@@ -92,7 +97,7 @@ impl Chunks {
     /// Chunks of about `size` bytes from `path` (`None` or `-` for
     /// stdin), decompressed as [`Text::load`] does.
     pub fn open(path: Option<&Path>, threads: usize, size: usize) -> Result<Chunks> {
-        let (src, _) = input::open(path, threads)?;
+        let (src, _) = input::open(mmft_path(path), threads)?;
         Ok(Chunks::from_reader(src, size))
     }
 

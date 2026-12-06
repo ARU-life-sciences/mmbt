@@ -41,7 +41,8 @@ impl Io {
     }
 
     fn out(&self) -> Result<Out> {
-        Out::open(self.output.as_deref(), self.threads())
+        // mmft writes to stdout for `-`
+        Out::open(self.output.as_deref().unwrap_or(std::path::Path::new("-")), self.threads())
     }
 }
 

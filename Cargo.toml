@@ -20,7 +20,7 @@ itoa = "1.0"
 memchr = "2.7"
 memmap2 = "0.9"
 # decompression (plain, gzip, BGZF, zstd; sniffed) and the buffered/BGZF writer
-mmft = { version = "0.6.2", default-features = false }
+mmft = { version = "0.7.0", default-features = false }
 
 [features]
 default = ["cli", "zstd"]

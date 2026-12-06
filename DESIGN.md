@@ -41,10 +41,11 @@ mmbt relies on it.
   `debug = "line-tables-only"`. A `fuzz` profile inherits release, with `panic = "unwind"`,
   `overflow-checks` and `debug-assertions`. cargo-dist is configured as in mmft.
 - Dependencies:
-  - `mmft = { version = "0.6", default-features = false, features = ["zstd"] }` for
-    `mmft::io::input::open`, which sniffs plain, gzip, BGZF, zstd or stdin and inflates BGZF and
-    gzip on several threads, and for `mmft::Out`, the buffered writer that writes BGZF for
-    `-o x.gz`.
+  - `mmft = { version = "0.7.0", default-features = false }` (zstd through mmbt's `zstd`
+    feature) for `mmft::io::input::open`, which sniffs plain, gzip, BGZF, zstd or stdin and
+    inflates BGZF and gzip on several threads, and for `mmft::Out`, the buffered writer that
+    writes BGZF for `--output x.gz`. Since 0.7 both take a path, with `-` for stdin or stdout;
+    mmbt's own functions still take `Option<&Path>` and convert (`text.rs`, `main.rs`).
   - memchr, memmap2, itoa, anyhow; clap only with the `cli` feature. Threads are std scoped
     threads (`par.rs`); rayon is not used.
   - Written here rather than taken from crates: a fast hasher for chromosome names, integer

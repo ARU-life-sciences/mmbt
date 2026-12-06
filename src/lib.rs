@@ -44,5 +44,5 @@ pub use text::Text;
 /// Threads to use by default: `$LSB_DJOB_NUMPROC` (an LSF job's slots),
 /// else the machine's, at most 8.
 pub fn default_threads() -> usize {
-    mmft::util::default_threads()
+    mmft::default_threads()
 }
