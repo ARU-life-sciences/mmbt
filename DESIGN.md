@@ -14,8 +14,13 @@ mmst, mmkt). The brief is `~/hub/handovers/interval-library.md`; that file calls
   for byte.
 - **Hit order:** mmbt always prints bedtools' default (unsorted, bin-ordered) order, whichever
   internal path runs, so `mmbt intersect A B` equals `bedtools intersect -a A -b B`.
-  `--sort-hits` gives `-sortout` order.
+  `--sort-hits` gives `-sortout` order. `--sorted` is the exception, because bedtools' `-sorted`
+  answers differently: it prints what `-sorted` prints (B's file order, and its missed hits; see
+  "--sorted" below).
 - **`intersect` is split** into `intersect`, `join`, `filter` and `count` (table below).
+- **Command names approved (2026-12-07):** `intersect --whole`; `join --part/--bp/--keep-unmatched`;
+  `filter --invert`; `count`; `--sort-hits`; `--frac-a/--frac-b/--reciprocal/--either` (short
+  `-f/-F/-r/-e`); `--same-strand/--opposite-strand` (`-s/-S`); `--sorted` and `-g/--genome`.
 - **In-house code.** No third-party interval or format crates (no coitrees, noodles or
   rust-htslib), and no Python or Lua: no pyo3 and no build-time Python. The user's own mmft is
   used for decompression and output. General-purpose crates stay: memchr, memmap2, rayon, itoa,
@@ -66,10 +71,10 @@ src/scan.rs         tab/newline bitmasks, 64 bytes at a time (SSE2; SWAR elsewhe
 src/rec.rs          Rec (32 bytes) and Recs (records in per-thread segments)
 src/sort.rs         LSD radix sort on starts; libstdc++ introsort and priority_queue copies
 src/index.rs        per-chromosome implicit interval tree (cgranges layout, in-house)
-src/sweep.rs        sorted merge-join, checking sort order as it reads
 src/par.rs          batch pipeline: parallel workers, output written back in input order
 src/ops/            sort, merge (+ colops: -c/-o operations), intersect (intersect, join, filter,
-                    count; with bedtools' bin order); to come: subtract, complement, coverage,
+                    count; with bedtools' bin order), sweep (bedtools' -sorted sweep, its order
+                    checks and mmbt's refusals); to come: subtract, complement, coverage,
                     closest, window, windows, slop, flank, cluster, jaccard
 src/main.rs         clap definitions (one file while there are few commands)
 tests/bedtools.rs   differential tests: each mmbt command against its bedtools command
@@ -81,7 +86,8 @@ benches/            bq benchmark scripts and result TSVs (no criterion; hyperfin
 
 - `ChromId(u32)`. `Chroms` interns names once and holds two orders: the genome-file order (when
   `-g` is given) and the byte-wise lexicographic order, which is the order of bedtools'
-  `std::map<string>` and what its `-sorted` expects without `-g` (to confirm).
+  `std::map<string>`. Without `-g`, bedtools' `-sorted` learns each file's order as it reads
+  and falls back on byte-wise order only to guess (see "--sorted" below).
 - Coordinates are `u64` in the API, 0-based and half-open. bedtools uses `int64_t`. Inside the
   index and the sorts, a chromosome whose largest end fits in u32 is stored as u32, which halves
   the memory traffic. This is a benchmark experiment: keep it only if it measurably helps.
@@ -146,13 +152,14 @@ The calling thread only writes finished buffers in batch order (`src/par.rs`, li
   forward from the previous query instead of descending the tree from the root. That gives
   sweep-like O(1) amortised queries without giving up parallelism.
 
-**Sweep path.** It is for when memory matters: B larger than RAM, or both inputs streamed. It
-keeps a start-sorted queue of active B intervals. Like bedder, it counts expired entries trapped
-behind a long live interval and compacts the queue when there are too many, so one
-chromosome-long interval cannot make the queue grow without limit. Memory-mapped sorted files are
-split at chromosome boundaries, found by binary search over the lines, and the chromosomes are
-swept in parallel. Which path runs is decided automatically (sortedness, sizes, `--sorted`,
-`--memory`); the output does not depend on it.
+**Sweep path.** The plan was a sweep chosen automatically when memory matters, with output that
+does not depend on the path. That cannot work for `-sorted`: bedtools' sweep prints hits in B's
+order and misses some that its unsorted path finds, so `--sorted` has to run bedtools' own sweep,
+step for step, and the user asks for it, as with `-sorted`. That is what exists (2026-12-07,
+section "--sorted" below). It reads both files whole, as the tree path does, so it does not yet
+save memory; bedtools streams. Still planned: streaming both files through the sweep (a
+start-sorted cache, compacted when a long interval traps expired entries, as in bedder), and
+sweeping memory-mapped files in parallel by chromosome, split by binary search over the lines.
 
 **Hit order.** Each B record's bedtools bin key (level, bin) and record number are packed in the
 node's payload, so a hit is one `u64` and an A record's hits are put in bedtools' order by
@@ -350,11 +357,75 @@ read in the 2.31.1 source (`intersectFile`, `BinTree`, `Record`, `RecordOutputMg
 - **Fractions:** `-f`/`-F` are parsed as doubles and kept as floats; the test is
   `(float)overlap / (float)len >= f` on widened lengths, `-r` copies `-f` to `-F`, `-e` takes
   either. bedtools refuses `-F` with `-r`, and `-e` with `-F` but no `-f`.
+- **Touching records with `-e` and `-f` alone:** `-F` keeps its default of 0, so a B record that
+  only touches A (overlap 0) passes as `0 >= 0`. bedtools finds one only in the bins it scans for
+  A, those of A's own span (`s` to `e-1` at each level), so a touching record on the other side
+  of a bin boundary is not reported. mmbt queries one base wider and keeps a touching record only
+  if its bin is one bedtools scans (`bin_scanned`). Found by reading the source on 2026-12-07,
+  after the 34953f7 commit (its tests gave `-e` only with `-F`); now fixed cases, including one at
+  the 16 kb boundary, and part of the generator.
 - **Headers:** `--header` prints A's header, also when nothing else is printed.
 - bedtools warns on stderr when chromosome names mix `chr1` and `1` styles; mmbt does not (stdout
   is the same).
-- Not yet: `-split`, several B files (`-names`, `-filenames`, `-C`), `-sorted` and `-g`, GFF, VCF
-  and BAM inputs.
+- Not yet: `-split`, several B files (`-names`, `-filenames`, `-C`), GFF, VCF and BAM inputs.
+
+## --sorted: how it matches bedtools -sorted
+
+`--sorted [-g G]` runs bedtools' sweep (`NewChromSweep`) in place of the tree, in all four
+commands, and prints what `bedtools intersect -sorted [-g G]` prints (`ops/sweep.rs`, read in the
+2.31.1 source and probed on 2026-12-07). The sweep reads B once, in step with A. A B record waits
+as the current record until A reaches it, and the records A may still reach sit in a cache in file
+order. For each A record the cache is scanned first: records A has passed are dropped, and the
+scan stops at the first record that starts after A and does not overlap it. Then B is read on
+while its records start before A's end.
+- **Hit order** is B's file order. `--sort-hits` sorts by start and end with the same `std::sort`
+  as `-sortout`.
+- **Missed hits.** "Passed" and "starts after" compare widened coordinates, but the files are
+  sorted only by the written start. Next to records with the same start, a zero-length record on
+  either side can be dropped early or never reached, so bedtools misses hits that its unsorted path
+  reports. With `-e` and `-f` alone, a record that only touches A's end is never reached, and one
+  that touches A's start is found only when it is read for that A record. mmbt reproduces all of
+  this.
+- **Early stop:** unless every A record needs an answer (`-v`, `-c`, `-wo`, `-wao`, `-loj`),
+  bedtools stops reading A when B is used up.
+- **Chromosome order.** With `-g` the genome file gives it, and a chromosome missing from the file
+  is an error. Without `-g`, bedtools learns each file's order as it reads. When A moves to a
+  chromosome B has not reached, it decides whether B is ahead or behind from A's order so far, or
+  by comparing names when it has to guess. It stops when the two files order two chromosomes
+  differently, or when names go down after it had assumed name order. At the very end, after its
+  output, it fails if B has a chromosome A lacks. mmbt makes the same checks at the same points,
+  so it fails where bedtools fails (printing nothing where bedtools fails after its output).
+- **Sort checks:** each file must be sorted by chromosome, then written start (zero-length
+  records included), and a chromosome may not come back. mmbt checks every record of both files
+  before the sweep.
+- **Blank lines:** bedtools' reader returns "no record" at an empty line, and the sweep takes that
+  as the end of the file. In A it cuts the output there (exit 0); in B the later records are never
+  compared; before the first record it leaves the file empty. mmbt gives the same output where this
+  changes nothing and refuses where it does. A line of spaces makes bedtools fail on the type
+  check, and mmbt fails too.
+- **Refusals,** where bedtools exits 0 with a wrong answer. mmbt stops with a message that names
+  the line and says what to change (sort both files the same way, give `--genome`, remove the
+  blank line, or leave out `--sorted`):
+  - the chromosome order makes bedtools skip a chromosome both files have (for example A on
+    chr2 then chr1, B on chr1: chr1 is never compared);
+  - a blank line hides A records that would print, or B records that would be hits;
+  - with `-e` and `-f` alone, a B record that only touches A's start is a hit that `masterScan`
+    frees at once while it is still in the hit list; the next B record read takes its memory and
+    is printed in its place (found by the generator). Counts stay right, so this is refused only
+    where the output shows B;
+  - with `-g`, bedtools stops reading when A is used up, so it never sees disorder or unknown
+    chromosomes in the rest of B; mmbt checks them anyway.
+
+  For the first two, mmbt runs the emulation, then sweeps each chromosome bedtools may have got
+  wrong on its own (one both files have, where bedtools skipped some of it or B's records run
+  past a blank line), and compares what the output needs: whether there is a hit, how many, or
+  which ones in order. It refuses at the first A record that differs.
+- **`-g` without `-sorted`:** bedtools only checks that the genome file has every chromosome
+  (not the order, nor ends past a chromosome's length), and so does mmbt.
+- **Other divergences:** mmbt's genome file reader refuses duplicate names and one-field lines and
+  accepts spaces as separators; both refuse a chromosome of length 0.
+- **Memory and threads:** both files are read whole (bedtools streams them), and the sweep runs
+  on one thread; the output is formatted and written on all threads.
 
 ## Command line
 
@@ -368,6 +439,8 @@ Positional inputs, one command per output mode, and the same flags everywhere.
 | `mmbt join A B [--bp] [--keep-unmatched] [--part]` | `intersect -wa -wb` / `-wo` / `-loj` / `-wao` / `-wb` |
 | `mmbt filter A B [--invert]` | `intersect -u` / `-v` |
 | `mmbt count A B` | `intersect -c` |
+| any of the four `--sorted [-g G]` | `intersect -sorted [-g G]` |
+| any of the four `-g G` | `intersect -g G` (chromosomes checked only) |
 | `mmbt subtract A B [--whole]` | `subtract` / `-A` |
 | `mmbt complement F -g G` | `complement -i F -g G` |
 | `mmbt coverage A B` | `coverage -a A -b B` |
@@ -482,6 +555,35 @@ in the last row, where A is ten times the size of B, mmbt uses about twice bedto
 every other row it uses a third or less. Streaming A in pieces would make mmbt's memory depend on
 B alone; that belongs with the sweep path.
 
+### --sorted against bedtools -sorted (2026-12-07)
+
+`benches/intersect.sh` with `SETS=sorted`, in bq job 169296 (node-13-25, 6 cores, load average
+about 240), on the `sweep` branch build. Mean of 3 runs after a warm-up; peak memory in MB. Every
+mmbt `--sorted` output was byte-identical to bedtools `-sorted`. synth: the same files as above,
+sorted with `LC_ALL=C sort -k1,1 -k2,2n`. dust and win: as above, in the assembly's order, with
+`-g` from `mmft len`. "tree" is mmbt without `--sorted` on the same sorted files (hits in bin
+order, so a different output). Results: `benches/results/intersect_sorted.2026-12-07.tsv`.
+
+| task (bedtools flags, all with `-sorted`) | output lines | bedtools | mmbt 1 thread | mmbt 6 threads | tree 1 / 6 threads | memory: bedtools / mmbt 1 / mmbt 6 |
+|---|---|---|---|---|---|---|
+| synth `intersect` () | 7,950,107 | 10.8 s | 2.5 s | 1.5 s | 3.0 / 1.5 s | 13 / 1,048 / 1,049 |
+| synth `join` (`-wa -wb`) | 7,950,107 | 16.6 s | 2.5 s | 1.6 s | 3.3 / 1.8 s | 13 / 1,048 / 1,231 |
+| synth `join --bp` (`-wo`) | 7,950,107 | 16.5 s | 2.6 s | 1.5 s | 2.8 / 1.6 s | 13 / 1,048 / 1,210 |
+| synth `join --keep-unmatched` (`-loj`) | 8,017,263 | 16.8 s | 2.6 s | 1.5 s | 2.9 / 1.7 s | 13 / 1,048 / 1,202 |
+| synth `join -f 0.5 -r` | 256,804 | 6.9 s | 2.0 s | 1.3 s | 3.0 / 1.6 s | 13 / 1,048 / 1,049 |
+| synth `filter` (`-u`) | 932,844 | 6.7 s | 1.9 s | 1.2 s | 2.6 / 1.4 s | 13 / 1,048 / 1,049 |
+| synth `filter --invert` (`-v`) | 67,156 | 6.6 s | 2.1 s | 1.1 s | 2.7 / 1.3 s | 13 / 1,048 / 1,049 |
+| synth `count` (`-c`) | 1,000,000 | 7.2 s | 2.3 s | 1.1 s | 2.8 / 1.5 s | 13 / 1,048 / 1,049 |
+| `count` A win, B dust (`-c -g`) | 1,412,982 | 7.6 s | 2.9 s | 1.7 s | 3.6 / 1.9 s | 22 / 1,375 / 1,375 |
+| `join` A dust, B win (`-wa -wb -g`) | 14,298,946 | 25.4 s | 3.6 s | 1.8 s | 4.6 / 1.2 s | 134 / 1,054 / 1,100 |
+
+mmbt `--sorted` is 2.6-7x faster than bedtools `-sorted` on one thread and 4.5-14x on six. (bedtools
+`-sorted` is also much faster than its unsorted path, but that ran on another node, so no ratio.) mmbt's two paths are about as fast as each other
+on sorted files, so for mmbt `--sorted` is about matching bedtools' answer, not about speed. In
+the last row the tree is faster on six threads (1.2 against 1.8 s) because the sweep itself runs on
+one thread over 14M A records. Memory is where bedtools wins: it streams both files and needs
+13-134 MB, while mmbt reads both into memory (1.0-1.4 GB). A streaming sweep would close that gap.
+
 ## Testing
 
 What exists (`cargo test`, 51 unit tests plus doctests; `examples/fuzz_parse.rs`):
@@ -513,9 +615,23 @@ stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOL
   level. Half the 12-column files are BED12 to bedtools. Each case takes one of the ten output
   modes, sometimes `-f`, `-F`, `-f -r` or `-f -F [-e]`, `-s` or `-S`, `--sort-hits` and
   `--header`. B never has a zero-length record at 0 (bedtools cannot bin it).
+  Since 2026-12-07 also `-f -e` without `-F` (touching records), and now and then a genome file
+  (`-g`, which without `--sorted` only checks the chromosomes).
+- `sweep` (`--sorted`): A and B sorted by chromosome, then start, with B on A's chromosomes most of
+  the time. The chromosome order is by name (60% of cases), another order both files share (10%),
+  two different orders (5%), or a genome file's (25%; the file sometimes has an extra chromosome
+  or lacks one). Now and then a blank line, or two records swapped. Then the same modes and options
+  as `intersect`, `-f -e` included.
 - Fixed cases for each rule found by probing (for intersect: zero-length records on either side in
   all ten modes, the empty B record for twelve kinds of B file, bin order, float fractions, the
-  strand refusals, BED12 numbers), and tests for inputs mmbt accepts where bedtools refuses.
+  strand refusals, BED12 numbers, touching records with `-f -e` on both sides of a bin boundary;
+  for `--sorted`: B-order hits, the sweep's missed hits, the order errors, `-g`), and tests for
+  inputs mmbt accepts where bedtools refuses.
+- **Refusals** (`refused_where_bedtools_is_wrong`): eleven cases where bedtools exits 0 with a wrong
+  answer and mmbt must refuse with a given message. In the random cases, a case lists the refusals
+  its input allows (for example "a blank line before this record" only when a file has one); mmbt
+  failing with one of those messages where bedtools succeeds counts as refused, anything else as a
+  difference. `MMBT_STRICT=1` counts every refusal as a difference.
 - On 2026-12-06: 2,000 cases per command, 0 differences (merge: 1,512 with output, 254 empty on
   both sides, 234 failed on both; sort: 2,000 with output). Intersect, after its two fixes below:
   2,000 cases, 0 differences (1,452 with output, 434 empty on both sides, 114 failed on both).
@@ -533,6 +649,15 @@ stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOL
   in three columns and queried in A's order. The final build (32-byte nodes, reordered queries,
   the benchmarked `mmbt-ix2`) passed 1,000 local cases per command, then 8 × 25,000 new intersect
   cases, 0 differences (141,557 with output, 47,308 empty on both sides, 11,135 failed on both).
+- `--sorted`: the first 2,000 local cases found the freed record of `-e -f` (5 cases; refused
+  since). Then, on 2026-12-07 (bq jobs 168996 and 168998), 16 × 25,000 sweep cases: 0
+  differences (232,028 with output, 84,867 empty on both sides, 62,521 failed on both, 20,584
+  refused as allowed); and 8 × 25,000 intersect cases with `-f -e` added: 0 differences (142,093
+  with output, 47,032 empty on both sides, 10,875 failed on both). The final build (`-g` without
+  `--sorted` accepted, and in the generator; jobs 170687 and 170689): 8 × 25,000 new sweep cases,
+  0 differences (116,128 with output, 42,394 empty on both sides, 31,256 failed on both, 10,222
+  refused as allowed), and 8 × 25,000 new intersect cases, 0 differences (140,812 with output,
+  46,612 empty on both sides, 12,576 failed on both).
 
 Still to come, as the brief says, with the `testing` skill:
 - Differential tests for the commands still to be built, and on real inputs.
@@ -554,8 +679,10 @@ Still to come, as the brief says, with the `testing` skill:
 3. **Index path done 2026-12-06 (branch `intersect`):** the implicit interval tree, bedtools' bin
    order, and `intersect`, `join`, `filter` and `count` with every output mode, `-f/-F/-r/-e`,
    `-s/-S`, `--sort-hits` and `--header`; differential tests, fixed cases, LSF fuzz arrays and
-   `benches/intersect.sh`. Still to come: the sweep path (`-sorted`, `-g`), several B files,
-   `-split`.
+   `benches/intersect.sh`. **Sweep path done 2026-12-07 (branch `sweep`):** `--sorted` and
+   `-g/--genome` as bedtools' `-sorted`, with its order checks, the refusals, and the `-e -f`
+   touching fix for both paths. Still to come: several B files, `-split`, and a streaming sweep
+   that saves memory.
 4. A benchmark job against bedtools and bedder; settle the tree vs AIList and the u32
    experiment.
 5. The other v0.1 commands, one by one, each with its differential tests.

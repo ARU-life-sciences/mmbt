@@ -99,6 +99,18 @@ struct Overlap {
     /// Print A's header lines first
     #[arg(long)]
     header: bool,
+    /// Both files are sorted by chromosome, then start: sweep through them
+    /// together, as bedtools' -sorted does (hits then come in B's order,
+    /// and bedtools' sweep misses some hits of zero-length records, which
+    /// mmbt reproduces)
+    #[arg(long)]
+    sorted: bool,
+    /// A genome file (a `.fai`, a `name<TAB>length` file, or a FASTA with a
+    /// `.fai`): every chromosome must be in it, and with --sorted it gives
+    /// the order of both files (without one the order is worked out from
+    /// the files, as bedtools does)
+    #[arg(short = 'g', long, value_name = "GENOME")]
+    genome: Option<PathBuf>,
 }
 
 impl Overlap {
@@ -116,6 +128,8 @@ impl Overlap {
             },
             header: self.header,
             sort_hits,
+            sorted: self.sorted,
+            genome: self.genome.clone(),
             threads,
         }
     }
@@ -197,7 +211,8 @@ enum Cmd {
         #[arg(short = 'w', long)]
         whole: bool,
         /// Order each A record's hits by B's start, then end, as
-        /// `-sortout`; by default they come in bedtools' bin order
+        /// `-sortout`; by default they come in bedtools' bin order (in B's
+        /// order with --sorted)
         #[arg(long)]
         sort_hits: bool,
     },
@@ -225,7 +240,8 @@ enum Cmd {
         #[arg(short = 'p', long, conflicts_with_all = ["bp", "keep_unmatched"])]
         part: bool,
         /// Order each A record's hits by B's start, then end, as
-        /// `-sortout`; by default they come in bedtools' bin order
+        /// `-sortout`; by default they come in bedtools' bin order (in B's
+        /// order with --sorted)
         #[arg(long)]
         sort_hits: bool,
     },

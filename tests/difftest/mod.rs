@@ -59,6 +59,11 @@ pub struct Case {
     pub files: Vec<(String, Vec<u8>)>,
     pub mmbt: Vec<String>,
     pub bedtools: Vec<String>,
+    /// mmbt errors (parts of its message) allowed where bedtools succeeds:
+    /// refusals of inputs bedtools gets wrong, set only where the
+    /// generator made such an input (DESIGN.md lists them). `MMBT_STRICT=1`
+    /// counts them as differences.
+    pub refusals: Vec<&'static str>,
 }
 
 /// What a run gave.
@@ -80,6 +85,8 @@ pub enum Agreed {
     Output(usize),
     /// both failed
     Failed,
+    /// bedtools succeeded, mmbt refused as the case allows
+    Refused,
 }
 
 /// Runs a case in `dir` (made and emptied here). `Err` describes a
@@ -96,7 +103,14 @@ pub fn check(case: &Case, mmbt: &Path, bedtools: &Path, dir: &Path) -> Result<Ag
     // compared (bedtools may have flushed part of its output, mmbt
     // checks everything before writing)
     if !want.ok && !got.ok {
+        if std::env::var_os("MMBT_SHOW_FAILED").is_some() {
+            eprintln!("both failed: bedtools: {}", werr.lines().find(|l| !l.trim().is_empty() && !l.contains("WARNING")).unwrap_or(""));
+        }
         return Ok(Agreed::Failed);
+    }
+    let strict = std::env::var_os("MMBT_STRICT").is_some_and(|v| v == "1");
+    if want.ok && !got.ok && !strict && case.refusals.iter().any(|m| gerr.contains(m)) {
+        return Ok(Agreed::Refused);
     }
     if want == got {
         return Ok(Agreed::Output(want.stdout.len()));
@@ -139,6 +153,10 @@ struct Shape {
     /// whether a zero-length record may start at 0 (bedtools intersect
     /// cannot bin one in B and stops; mmbt accepts it)
     zero_at_origin: bool,
+    /// whether empty and whitespace-only lines may come among the records
+    blank_lines: bool,
+    /// whether a sorted file may get two records swapped
+    swaps: bool,
 }
 
 const CHROMS: [&str; 9] = ["chr1", "chr2", "chr10", "chrX", "scaffold_7", "c", "chrUn_KI270302v1", "chr1_alt", "Chr3"];
@@ -162,6 +180,8 @@ fn shape(r: &mut Rng, big: bool) -> Shape {
         zero_len: *r.pick(&[0, 0, 10, 3]),
         crlf: r.chance(15),
         zero_at_origin: true,
+        blank_lines: true,
+        swaps: true,
     }
 }
 
@@ -202,6 +222,13 @@ fn column(r: &mut Rng, c: usize, numeric_scores: bool, odd_numbers: bool) -> Str
 /// spaces if `ws_lines` (bedtools sort refuses those; mmbt skips them).
 /// Returns the text and the number of columns.
 fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) -> (Vec<u8>, usize) {
+    let (t, n, _) = bed_swapped(r, s, sorted, odd_numbers, ws_lines);
+    (t, n)
+}
+
+/// [`bed`], and whether it swapped two records of a sorted file.
+fn bed_swapped(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) -> (Vec<u8>, usize, bool) {
+    let mut swapped = false;
     let numeric_scores = !r.chance(6);
     // a numeric blockCount (column 10) makes a 12-column file BED12 to
     // bedtools, which then wants it numeric on every line
@@ -230,10 +257,11 @@ fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) 
     if sorted {
         recs.sort_by_key(|x| (x.0, x.1));
         // now and then two records out of order, for the sort check
-        if recs.len() > 2 && r.chance(12) {
+        if recs.len() > 2 && r.chance(12) && s.swaps {
             let i = r.below(recs.len() as u64 - 1) as usize;
             let j = if r.chance(2) { i + 1 } else { r.below(recs.len() as u64) as usize };
             recs.swap(i, j);
+            swapped = i != j;
         }
     }
     let eol: &[u8] = if s.crlf { b"\r\n" } else { b"\n" };
@@ -245,9 +273,9 @@ fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) 
     for (i, (c, st, en, extra)) in recs.iter().enumerate() {
         if i >= 6 {
             match r.below(40) {
-                0 => t.extend_from_slice(eol),
+                0 if s.blank_lines => t.extend_from_slice(eol),
                 1 => t.extend_from_slice(b"#c\n"),
-                2 if ws_lines => t.extend_from_slice(b"  \n"),
+                2 if ws_lines && s.blank_lines => t.extend_from_slice(b"  \n"),
                 _ => {}
             }
         }
@@ -272,7 +300,7 @@ fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) 
             t.pop();
         }
     }
-    (t, s.ncols)
+    (t, s.ncols, swapped)
 }
 
 const OPS: [&str; 23] = [
@@ -328,7 +356,7 @@ pub fn merge_case(r: &mut Rng) -> Case {
             b.extend(["-prec".into(), p]);
         }
     }
-    Case { files: vec![("in.bed".into(), text)], mmbt: m, bedtools: b }
+    Case { files: vec![("in.bed".into(), text)], mmbt: m, bedtools: b, refusals: Vec::new() }
 }
 
 /// A random `sort` case.
@@ -358,7 +386,69 @@ pub fn sort_case(r: &mut Rng) -> Case {
         m.push("--header".into());
         b.push("-header".into());
     }
-    Case { files, mmbt: m, bedtools: b }
+    Case { files, mmbt: m, bedtools: b, refusals: Vec::new() }
+}
+
+/// An output mode and options for `intersect` and the like, run on
+/// `a.bed` and `b.bed`, with `extra` (mmbt's, bedtools') arguments
+/// after the mode: mmbt's and bedtools' command lines.
+fn overlap_args(r: &mut Rng, extra: &[(&[&str], &[&str])]) -> (Vec<String>, Vec<String>) {
+    let (mode_m, mode_b) = *r.pick(&INTERSECT_MODES);
+    let mut m: Vec<String> = mode_m.iter().map(|s| s.to_string()).collect();
+    m.extend(["a.bed".into(), "b.bed".into()]);
+    let mut b: Vec<String> = ["intersect", "-a", "a.bed", "-b", "b.bed"].iter().map(|s| s.to_string()).collect();
+    b.extend(mode_b.iter().map(|s| s.to_string()));
+    for (x, y) in extra {
+        m.extend(x.iter().map(|s| s.to_string()));
+        b.extend(y.iter().map(|s| s.to_string()));
+    }
+    let both = |m: &mut Vec<String>, b: &mut Vec<String>, x: &[&str]| {
+        m.extend(x.iter().map(|s| s.to_string()));
+        b.extend(x.iter().map(|s| s.to_string()));
+    };
+    const FRACS: [&str; 8] = ["0.1", "0.5", "1.0", "0.25", "0.333", "1e-9", "0.99", "0.6"];
+    match r.below(11) {
+        // -e with -f alone: records that only touch pass
+        10 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-f", f, "-e"]);
+        }
+        0 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-f", f]);
+        }
+        1 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-F", f]);
+        }
+        2 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-f", f, "-r"]);
+        }
+        3 => {
+            let (f, g) = (*r.pick(&FRACS), *r.pick(&FRACS));
+            both(&mut m, &mut b, &["-f", f, "-F", g]);
+            if r.chance(2) {
+                both(&mut m, &mut b, &["-e"]);
+            }
+        }
+        _ => {}
+    }
+    match r.below(8) {
+        0 => both(&mut m, &mut b, &["-s"]),
+        1 => both(&mut m, &mut b, &["-S"]),
+        _ => {}
+    }
+    let prints_hits = matches!(mode_b, [] | ["-wa"] | ["-wa", "-wb"] | ["-wb"] | ["-wo"] | ["-loj"] | ["-wao"]);
+    if prints_hits && r.chance(4) {
+        m.push("--sort-hits".into());
+        b.push("-sortout".into());
+    }
+    if r.chance(3) {
+        m.push("--header".into());
+        b.push("-header".into());
+    }
+    (m, b)
 }
 
 /// The intersect output modes: mmbt's arguments, bedtools' options.
@@ -399,51 +489,133 @@ pub fn intersect_case(r: &mut Rng) -> Case {
     let (sorted_a, sorted_b) = (r.chance(3), r.chance(3));
     let (ta, _) = bed(r, &sa, sorted_a, true, true);
     let (tb, _) = bed(r, &sb, sorted_b, true, true);
-    let (mode_m, mode_b) = *r.pick(&INTERSECT_MODES);
-    let mut m: Vec<String> = mode_m.iter().map(|s| s.to_string()).collect();
-    m.extend(["a.bed".into(), "b.bed".into()]);
-    let mut b: Vec<String> = ["intersect", "-a", "a.bed", "-b", "b.bed"].iter().map(|s| s.to_string()).collect();
-    b.extend(mode_b.iter().map(|s| s.to_string()));
-    let both = |m: &mut Vec<String>, b: &mut Vec<String>, x: &[&str]| {
-        m.extend(x.iter().map(|s| s.to_string()));
-        b.extend(x.iter().map(|s| s.to_string()));
+    let mut files = vec![("a.bed".into(), ta), ("b.bed".into(), tb)];
+    // a genome file now and then: without --sorted both tools only check
+    // that it has every chromosome
+    let (m, b) = if r.chance(10) {
+        let mut all: Vec<&'static str> = sa.chroms.iter().chain(&sb.chroms).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        shuffle(r, &mut all);
+        files.push(("g.txt".into(), genome_file(r, &all).0));
+        overlap_args(r, &[(&["-g", "g.txt"], &["-g", "g.txt"])])
+    } else {
+        overlap_args(r, &[])
     };
-    const FRACS: [&str; 8] = ["0.1", "0.5", "1.0", "0.25", "0.333", "1e-9", "0.99", "0.6"];
-    match r.below(10) {
-        0 => {
-            let f = *r.pick(&FRACS);
-            both(&mut m, &mut b, &["-f", f]);
-        }
-        1 => {
-            let f = *r.pick(&FRACS);
-            both(&mut m, &mut b, &["-F", f]);
-        }
-        2 => {
-            let f = *r.pick(&FRACS);
-            both(&mut m, &mut b, &["-f", f, "-r"]);
-        }
-        3 => {
-            let (f, g) = (*r.pick(&FRACS), *r.pick(&FRACS));
-            both(&mut m, &mut b, &["-f", f, "-F", g]);
-            if r.chance(2) {
-                both(&mut m, &mut b, &["-e"]);
-            }
-        }
-        _ => {}
+    Case { files, mmbt: m, bedtools: b, refusals: Vec::new() }
+}
+
+/// A genome file listing `chroms` in that order, as `name<TAB>length` or
+/// `.fai` lines, sometimes with another chromosome, and now and then
+/// without one of them (then the second value is true). Lengths are
+/// random, mostly beyond the records: neither tool checks them.
+fn genome_file(r: &mut Rng, chroms: &[&'static str]) -> (Vec<u8>, bool) {
+    let mut g = chroms.to_vec();
+    if r.chance(4) {
+        let i = r.below(g.len() as u64 + 1) as usize;
+        g.insert(i, *r.pick(&["chrM", "unplaced_9"]));
     }
-    match r.below(8) {
-        0 => both(&mut m, &mut b, &["-s"]),
-        1 => both(&mut m, &mut b, &["-S"]),
-        _ => {}
+    let missing = g.len() > 1 && r.chance(10);
+    if missing {
+        g.remove(r.below(g.len() as u64) as usize);
     }
-    let prints_hits = matches!(mode_b, [] | ["-wa"] | ["-wa", "-wb"] | ["-wb"] | ["-wo"] | ["-loj"] | ["-wao"]);
-    if prints_hits && r.chance(4) {
-        m.push("--sort-hits".into());
-        b.push("-sortout".into());
+    let mut t = String::new();
+    for c in &g {
+        let len = 1 + r.below(10_000_000_000);
+        if r.chance(3) {
+            t.push_str(&format!("{c}\t{len}\t{}\t60\t61\n", r.below(1000)));
+        } else {
+            t.push_str(&format!("{c}\t{len}\n"));
+        }
     }
-    if r.chance(3) {
-        m.push("--header".into());
-        b.push("-header".into());
+    (t.into_bytes(), missing)
+}
+
+/// Whether `text` has an empty or whitespace-only line (which ends a file
+/// for bedtools' sweep).
+fn has_blank_line(text: &[u8]) -> bool {
+    let body = text.strip_suffix(b"\n").unwrap_or(text);
+    body.split(|&c| c == b'\n').any(|l| l.iter().all(|&c| c == b' ' || c == b'\t' || c == b'\r'))
+}
+
+fn shuffle<T>(r: &mut Rng, v: &mut [T]) {
+    for i in (1..v.len()).rev() {
+        v.swap(i, r.below(i as u64 + 1) as usize);
     }
-    Case { files: vec![("a.bed".into(), ta), ("b.bed".into(), tb)], mmbt: m, bedtools: b }
+}
+
+/// A random `--sorted` case (bedtools `-sorted`): A and B sorted by
+/// chromosome, then start, in name order, in another order both share,
+/// in two different orders, or in a genome file's order (`-g`); with the
+/// ties and zero-length records where bedtools' sweep misses hits, and now
+/// and then a blank line, which ends a file for the sweep.
+pub fn sweep_case(r: &mut Rng) -> Case {
+    let big = r.chance(8);
+    let mut sa = shape(r, big);
+    let big_b = big || r.chance(4);
+    let mut sb = shape(r, big_b);
+    if !r.chance(5) {
+        sb.chroms = sa.chroms.clone();
+    }
+    if !r.chance(6) {
+        sb.range = sa.range;
+    }
+    if r.chance(6) {
+        sb.maxlen = *r.pick(&[1_000_000, 20_000_000]);
+        sb.n = sb.n.min(100);
+    }
+    sa.blank_lines = r.chance(12);
+    sb.blank_lines = r.chance(12);
+    sa.swaps = r.chance(4);
+    sb.swaps = r.chance(4);
+    // the chromosome order: 0-11 by name, 12-13 another order in both, 14
+    // two different orders, 15-19 a genome file's
+    let kind = match r.below(20) {
+        0..12 => 0,
+        12..14 => 5,
+        14 => 7,
+        _ => 8,
+    };
+    let mut all: Vec<&'static str> = sa.chroms.iter().chain(&sb.chroms).copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    if kind >= 5 {
+        shuffle(r, &mut all);
+    }
+    let mut order_b = all.clone();
+    if kind == 7 {
+        shuffle(r, &mut order_b);
+    }
+    let rank = |c: &str, o: &[&str]| o.iter().position(|x| *x == c).expect("listed");
+    sa.chroms.sort_by_key(|c| rank(c, &all));
+    sb.chroms.sort_by_key(|c| rank(c, &order_b));
+    let (ta, _, swap_a) = bed_swapped(r, &sa, true, true, true);
+    let (tb, _, swap_b) = bed_swapped(r, &sb, true, true, true);
+    let mut refusals = Vec::new();
+    if has_blank_line(&ta) || has_blank_line(&tb) {
+        refusals.push("a blank line before this record");
+    }
+    if (5..8).contains(&kind) {
+        refusals.push("never compares the records");
+    }
+    // -e with -f alone lets records that only touch count, and bedtools'
+    // sweep then prints a freed B record (found by this generator)
+    refusals.push("bedtools -sorted frees such a record");
+    let mut files = vec![("a.bed".to_string(), ta), ("b.bed".to_string(), tb)];
+    let (m, b) = if kind >= 8 {
+        let (t, missing) = genome_file(r, &all);
+        files.push(("g.txt".into(), t));
+        // bedtools with -g stops reading a file once the other is used up,
+        // and so may not see what mmbt refuses
+        if swap_a || swap_b {
+            refusals.push("not sorted");
+        }
+        if missing {
+            refusals.push("is not in the genome file");
+        }
+        overlap_args(r, &[(&["--sorted", "-g", "g.txt"], &["-sorted", "-g", "g.txt"])])
+    } else {
+        overlap_args(r, &[(&["--sorted"], &["-sorted"])])
+    };
+    Case { files, mmbt: m, bedtools: b, refusals }
 }

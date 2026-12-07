@@ -1,7 +1,7 @@
 //! Long differential runs of mmbt against bedtools 2.31.1, with the
 //! generator of `tests/bedtools.rs`.
 //!
-//! `fuzz_bedtools MMBT merge|sort|intersect SEED ITERS [KEEP_DIR]` runs cases SEED ..
+//! `fuzz_bedtools MMBT merge|sort|intersect|sweep SEED ITERS [KEEP_DIR]` runs cases SEED ..
 //! SEED+ITERS-1 in a new directory under $TMPDIR (removed at the end) and
 //! prints one line of counts. A difference is printed in full, and its
 //! case is copied to KEEP_DIR/fail_SEED (default: the work directory,
@@ -18,13 +18,13 @@
 #[path = "../tests/difftest/mod.rs"]
 mod difftest;
 
-use difftest::{Agreed, Rng, bedtools, check, intersect_case, merge_case, sort_case};
+use difftest::{Agreed, Rng, bedtools, check, intersect_case, merge_case, sort_case, sweep_case};
 use std::path::PathBuf;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: fuzz_bedtools MMBT merge|sort|intersect SEED ITERS [KEEP_DIR]");
+        eprintln!("usage: fuzz_bedtools MMBT merge|sort|intersect|sweep SEED ITERS [KEEP_DIR]");
         std::process::exit(2);
     }
     // cases run in their own directory: the binary's path must be absolute
@@ -33,6 +33,7 @@ fn main() {
         "merge" => merge_case,
         "sort" => sort_case,
         "intersect" => intersect_case,
+        "sweep" => sweep_case,
         c => {
             eprintln!("unknown command {c}");
             std::process::exit(2);
@@ -48,13 +49,14 @@ fn main() {
         std::process::exit(2);
     };
     let work = root.join("case");
-    let (mut output, mut empty, mut failed, mut differ) = (0u64, 0u64, 0u64, 0u64);
+    let (mut output, mut empty, mut failed, mut refused, mut differ) = (0u64, 0u64, 0u64, 0u64, 0u64);
     for s in seed..seed + iters {
         let case = make(&mut Rng(s));
         match check(&case, &mmbt, &bt, &work) {
             Ok(Agreed::Output(0)) => empty += 1,
             Ok(Agreed::Output(_)) => output += 1,
             Ok(Agreed::Failed) => failed += 1,
+            Ok(Agreed::Refused) => refused += 1,
             Err(e) => {
                 differ += 1;
                 println!("seed {s}: {e}");
@@ -72,7 +74,7 @@ fn main() {
         let _ = std::fs::remove_dir_all(&root);
     }
     println!(
-        "{} seeds {seed}..{}: {iters} cases, {output} same output, {empty} both empty, {failed} both failed, {differ} differ",
+        "{} seeds {seed}..{}: {iters} cases, {output} same output, {empty} both empty, {failed} both failed, {refused} refused as allowed, {differ} differ",
         a[2],
         seed + iters - 1
     );

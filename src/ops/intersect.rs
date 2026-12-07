@@ -21,19 +21,28 @@
 //!   A's written coordinates and B's widened ones, so a zero-length B
 //!   inside A gives `[s-1, s+1)`. `-wo` counts `min - max` bases, less two
 //!   when B has zero length (so 0, -1 or -2).
+//! - The one way two records that only touch can pass: `-e` with `-f` and
+//!   no `-F`, where bedtools finds `0 >= 0` bases enough for B. Even then
+//!   it sees only those in the bins it looks in, which depend on where
+//!   16 kb boundaries fall.
 //! - A is read whole and cut into pieces that are answered and printed in
 //!   parallel, then written in order.
+//! - With `--sorted` (`-sorted`), bedtools sweeps through both files
+//!   instead, which finds hits in another order and misses some: that path
+//!   is [`crate::ops::sweep`].
 
 use crate::chrom::Chroms;
+use crate::genome::read_genome;
 use crate::index::{Node, Tree};
-use crate::ops::{BedType, check_bed12, pieces, put_header, put_rec, put_with_coords};
+use crate::ops::sweep::{Need, SweepIn, check_sorted, sweep};
+use crate::ops::{BedType, check_bed12, line_of, pieces, put_header, put_rec, put_with_coords};
 use crate::par;
 use crate::parse::bed::{BedOpts, HeaderRule, read_bed};
 use crate::rec::{Rec, Recs, Strand};
 use crate::sort::std_sort;
 use anyhow::{Result, bail};
 use mmft::io::output::Out;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 /// What is printed per A record.
@@ -111,8 +120,44 @@ pub struct IntersectOpts {
     pub header: bool,
     /// `-sortout`
     pub sort_hits: bool,
+    /// `-sorted`: both files are sorted; sweep instead of indexing B
+    pub sorted: bool,
+    /// `-g`: the chromosome order of `-sorted`
+    pub genome: Option<PathBuf>,
     /// threads
     pub threads: usize,
+}
+
+impl Mode {
+    /// Whether bedtools must answer every A record (`_runToQueryEnd`);
+    /// otherwise its sweep stops when B runs out.
+    fn run_to_query_end(self) -> bool {
+        matches!(self, Mode::NoHit | Mode::Count | Mode::JoinBp | Mode::LeftJoinBp | Mode::LeftJoin)
+    }
+
+    /// What of the hits the output needs.
+    fn need(self) -> Need {
+        match self {
+            Mode::Any | Mode::NoHit => Need::Any,
+            Mode::Count => Need::Count,
+            _ => Need::Keys,
+        }
+    }
+
+    /// Whether the output shows the B records of hits, as text or as the
+    /// coordinates of the overlap.
+    fn shows_b(self) -> bool {
+        !matches!(self, Mode::Whole | Mode::Any | Mode::NoHit | Mode::Count)
+    }
+
+    /// Whether an A record with `n` hits prints anything.
+    fn prints(self, n: usize) -> bool {
+        match self {
+            Mode::NoHit => n == 0,
+            Mode::Count | Mode::LeftJoin | Mode::LeftJoinBp => true,
+            _ => n > 0,
+        }
+    }
 }
 
 /// The overlap test after the options are settled.
@@ -122,6 +167,8 @@ struct Rule {
     fb: f32,
     either: bool,
     any_amount: bool,
+    /// records that only touch pass (`-e`, `-f`, no `-F`)
+    touch: bool,
     /// any overlap on any strand: nothing to check
     plain: bool,
     strand: StrandRule,
@@ -177,6 +224,16 @@ pub fn bin_key(ws: i64, we: i64) -> u32 {
     7 << 22
 }
 
+/// Whether bedtools' `BinTree::getHits` looks in the bin of a B record
+/// (its [`bin_key`]) for an A record at `[qs, qe)` (widened): at each
+/// level it scans the bins from `qs`'s to `qe - 1`'s.
+fn bin_scanned(key: u32, qs: i64, qe: i64) -> bool {
+    let level = (key >> 22) as usize;
+    let bin = (key & ((1 << 22) - 1)) as i64 - OFFSETS[level];
+    let shift = 14 + 3 * level as u32;
+    (qs >> shift) <= bin && bin <= ((qe - 1) >> shift)
+}
+
 #[inline(always)]
 fn strand_of(r: &Rec, has: bool) -> Strand {
     if has { r.strand() } else { Strand::Unknown }
@@ -206,6 +263,18 @@ fn passes(rule: &Rule, a: &Rec, b: &Rec, bs: i64, be: i64) -> bool {
     if rule.either { fa || fb } else { fa && fb }
 }
 
+/// bedtools' `Record::sameChromIntersects`, for two records on one
+/// chromosome.
+#[inline]
+fn intersects(rule: &Rule, a: &Rec, b: &Rec) -> bool {
+    let (bs, be) = (b.wstart(), b.wend());
+    let (ms, me) = (a.wstart().max(bs), a.wend().min(be));
+    if me < ms || (me == ms && !rule.touch) {
+        return false;
+    }
+    rule.plain || passes(rule, a, b, bs, be)
+}
+
 /// A records per output piece.
 const PIECE: usize = 1 << 16;
 
@@ -213,6 +282,9 @@ const PIECE: usize = 1 << 16;
 struct Emit<'a> {
     mode: Mode,
     sort_hits: bool,
+    /// hits come as tree keys, to be put in bin order (else they are in
+    /// order already)
+    by_key: bool,
     atext: &'a [u8],
     btext: &'a [u8],
     brecs: &'a [Rec],
@@ -221,14 +293,15 @@ struct Emit<'a> {
 }
 
 impl Emit<'_> {
-    /// Appends what A record `ar` prints, given its hits (keys from the
-    /// trees, in any order).
+    /// Appends what A record `ar` prints, given its `n` hits: B record
+    /// numbers in the low 32 bits (in any order if `by_key`); the list may
+    /// be left empty where only `n` counts (`-u`, `-v`, `-c`).
     #[inline]
-    fn record(&self, buf: &mut Vec<u8>, ar: &Rec, hits: &mut [u64], itoa: &mut itoa::Buffer) {
+    fn record(&self, buf: &mut Vec<u8>, ar: &Rec, n: usize, hits: &mut [u64], itoa: &mut itoa::Buffer) {
         let (mode, atext, btext) = (self.mode, self.atext, self.btext);
         match mode {
             Mode::Any | Mode::NoHit => {
-                if hits.is_empty() == (mode == Mode::NoHit) {
+                if (n == 0) == (mode == Mode::NoHit) {
                     put_rec(buf, atext, ar);
                     buf.push(b'\n');
                 }
@@ -237,7 +310,7 @@ impl Emit<'_> {
             Mode::Count => {
                 put_rec(buf, atext, ar);
                 buf.push(b'\t');
-                buf.extend_from_slice(itoa.format(hits.len()).as_bytes());
+                buf.extend_from_slice(itoa.format(n).as_bytes());
                 buf.push(b'\n');
                 return;
             }
@@ -256,7 +329,9 @@ impl Emit<'_> {
             return;
         }
         if hits.len() > 1 {
-            hits.sort_unstable();
+            if self.by_key {
+                hits.sort_unstable();
+            }
             if self.sort_hits {
                 let brecs = self.brecs;
                 std_sort(hits, |x, y| {
@@ -305,10 +380,43 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
     let (fa, fb) = opts.fractions()?;
     let stranded = opts.strand != StrandRule::Any;
     let bopts = BedOpts { strand: stranded, header: HeaderRule::New };
-    let mut chroms = Chroms::new();
+    // a genome file's chromosomes come first, so their ids are its order
+    let mut chroms = match &opts.genome {
+        Some(g) => read_genome(g)?,
+        None => Chroms::new(),
+    };
+    let in_genome = chroms.len();
+    for c in 0..in_genome as u32 {
+        let c = crate::chrom::ChromId(c);
+        if chroms.length(c) == Some(0) {
+            bail!(
+                "{}: chromosome {} has length 0 (bedtools also refuses this)",
+                opts.genome.as_deref().map(Path::display).expect("a genome file"),
+                String::from_utf8_lossy(chroms.name(c))
+            );
+        }
+    }
     let mut bbed = read_bed(b, &mut chroms, bopts, threads)?;
     let b_chroms = chroms.len();
     let abed = read_bed(a, &mut chroms, bopts, threads)?;
+    // without --sorted bedtools only checks that the genome file has every
+    // chromosome (the sweep's checks below also cover the order)
+    if let Some(g) = &opts.genome
+        && !opts.sorted
+        && chroms.len() > in_genome
+    {
+        let (bed, r) = [&bbed, &abed]
+            .into_iter()
+            .find_map(|bed| bed.recs.iter().find(|r| r.chrom.0 as usize >= in_genome).map(|r| (bed, r)))
+            .expect("a record on the new chromosome");
+        bail!(
+            "{}:{}: chromosome {} is not in the genome file {}",
+            bed.name,
+            line_of(&bed.text, r.off()),
+            String::from_utf8_lossy(chroms.name(r.chrom)),
+            g.display()
+        );
+    }
     let (atype, btype) = (BedType::of(&abed), BedType::of(&bbed));
     for (bed, t) in [(&abed, atype), (&bbed, btype)] {
         if stranded && !t.strand_allowed() {
@@ -322,18 +430,93 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
         fb,
         either: opts.either,
         any_amount: fa == 0.0 && fb == 0.0,
+        touch: opts.either && fa > 0.0 && fb == 0.0,
         plain: fa == 0.0 && fb == 0.0 && opts.strand == StrandRule::Any,
         strand: opts.strand,
         a_strands: atype.has_strand(),
         b_strands: btype.has_strand(),
     };
 
-    // B: records in file order, their bins, and a tree per chromosome
+    // B: records in file order
     let brecs = bbed.recs.to_vec();
     bbed.recs = Recs::default();
     if u32::try_from(brecs.len()).is_err() {
         bail!("{}: more than 2^32 records", bbed.name);
     }
+    let mut head = Vec::new();
+    if opts.header {
+        put_header(&mut head, &abed.text, &abed.header);
+    }
+    let mut null = Vec::new();
+    btype.put_null(&mut null, bbed.ncols);
+    let mode = opts.mode;
+
+    if opts.sorted {
+        let gname = opts.genome.as_deref().map(|g| g.display().to_string());
+        let genome = gname.as_deref().map(|n| (in_genome, n));
+        let aruns = check_sorted(abed.recs.iter(), &abed.name, &abed.text, &chroms, genome)?;
+        let bruns = check_sorted(brecs.iter(), &bbed.name, &bbed.text, &chroms, genome)?;
+        let sw = sweep(&SweepIn {
+            a: &abed.recs,
+            b: &brecs,
+            names: [&abed.name, &bbed.name],
+            texts: [&abed.text[..], &bbed.text[..]],
+            chroms: &chroms,
+            genome: genome.is_some(),
+            runs: [&aruns, &bruns],
+            run_to_query_end: mode.run_to_query_end(),
+            need: mode.need(),
+            prints: |n| mode.prints(n),
+            shows_b: mode.shows_b(),
+            test: |x: &Rec, y: &Rec| intersects(&rule, x, y),
+        })?;
+        out.put(&head)?;
+        let emit = Emit {
+            mode,
+            sort_hits: opts.sort_hits,
+            by_key: false,
+            atext: &abed.text,
+            btext: &bbed.text,
+            brecs: &brecs,
+            null: &null,
+        };
+        let keep = mode.need() == Need::Keys;
+        // A records after a blank line print nothing (bedtools never
+        // reads them, and mmbt has made sure they would not print)
+        let ps = pieces(sw.end, PIECE);
+        // where each piece's hits start
+        let mut koff = Vec::with_capacity(ps.len());
+        let mut k = 0usize;
+        for &(lo, hi) in &ps {
+            koff.push(k);
+            if keep {
+                k += sw.counts[lo..hi].iter().map(|&c| c as usize).sum::<usize>();
+            }
+        }
+        par::ordered(
+            ps.len(),
+            threads,
+            |p, buf| {
+                let (lo, hi) = ps[p];
+                let mut k = koff[p];
+                let mut itoa = itoa::Buffer::new();
+                let mut hits: Vec<u64> = Vec::new();
+                for (i, ar) in (lo..hi).zip(abed.recs.range(lo, hi)) {
+                    let n = sw.counts[i] as usize;
+                    hits.clear();
+                    if keep {
+                        hits.extend(sw.keys[k..k + n].iter().map(|&x| x as u64));
+                        k += n;
+                    }
+                    emit.record(buf, ar, n, &mut hits, &mut itoa);
+                }
+            },
+            |b| out.put(b),
+        )?;
+        return Ok(());
+    }
+
+    // the index path: each B record's bin, and a tree per chromosome
     // each tree node carries the record's place in bedtools' hit order,
     // bin key then file order, which is also its number
     let mut per: Vec<Vec<Node>> = vec![Vec::new(); b_chroms];
@@ -358,23 +541,30 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
     });
     let trees: Vec<Tree> = built.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
 
-    let mut head = Vec::new();
-    if opts.header {
-        put_header(&mut head, &abed.text, &abed.header);
-    }
     out.put(&head)?;
-
-    let mut null = Vec::new();
-    btype.put_null(&mut null, bbed.ncols);
-    let emit = Emit { mode: opts.mode, sort_hits: opts.sort_hits, atext: &abed.text, btext: &bbed.text, brecs: &brecs, null: &null };
+    let emit =
+        Emit { mode, sort_hits: opts.sort_hits, by_key: true, atext: &abed.text, btext: &bbed.text, brecs: &brecs, null: &null };
     let query = |ar: &Rec, hits: &mut Vec<u64>| {
-        if let Some(t) = trees.get(ar.chrom.idx()) {
-            t.query(ar.wstart(), ar.wend(), |key, bs, be| {
-                if rule.plain || passes(&rule, ar, &brecs[key as u32 as usize], bs, be) {
+        let Some(t) = trees.get(ar.chrom.idx()) else { return };
+        let (qs, qe) = (ar.wstart(), ar.wend());
+        if rule.touch {
+            // records that only touch pass too, if bedtools looks in
+            // their bin
+            t.query(qs - 1, qe + 1, |key, bs, be| {
+                if (bs == qe || be == qs) && !bin_scanned((key >> 32) as u32, qs, qe) {
+                    return;
+                }
+                if passes(&rule, ar, &brecs[key as u32 as usize], bs, be) {
                     hits.push(key);
                 }
             });
+            return;
         }
+        t.query(qs, qe, |key, bs, be| {
+            if rule.plain || passes(&rule, ar, &brecs[key as u32 as usize], bs, be) {
+                hits.push(key);
+            }
+        });
     };
     let ps = pieces(abed.recs.len(), PIECE);
     par::ordered(
@@ -394,7 +584,7 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
                 for ar in abed.recs.range(lo, hi) {
                     hits.clear();
                     query(ar, &mut hits);
-                    emit.record(buf, ar, &mut hits, &mut itoa);
+                    emit.record(buf, ar, hits.len(), &mut hits, &mut itoa);
                 }
                 return;
             }
@@ -412,7 +602,7 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
                 span[i as usize] = (a, hits.len());
             }
             for (ar, &(a, b)) in recs.iter().zip(&span) {
-                emit.record(buf, ar, &mut hits[a..b], &mut itoa);
+                emit.record(buf, ar, b - a, &mut hits[a..b], &mut itoa);
             }
         },
         |b| out.put(b),
@@ -450,6 +640,8 @@ mod tests {
             strand: StrandRule::Any,
             header: false,
             sort_hits: false,
+            sorted: false,
+            genome: None,
             threads: 1,
         };
         assert_eq!(o(Some(0.5), None, true, false).fractions().unwrap(), (0.5, 0.5));

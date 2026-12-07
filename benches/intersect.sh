@@ -1,8 +1,12 @@
 #!/bin/bash
-# mmbt intersect, join, filter and count against bedtools intersect 2.31.1
-# (without -sorted: both hold B in memory): time, peak memory, and whether
-# the output is byte-identical. One LSF job, so every number comes from the
-# same node:
+# mmbt intersect, join, filter and count against bedtools intersect 2.31.1:
+# time, peak memory, and whether the output is byte-identical. Two sets
+# (SETS, default "tree sorted"): `tree`, unsorted inputs, where both tools
+# hold B in memory; `sorted`, sorted inputs with bedtools -sorted against
+# mmbt --sorted (bedtools streams both files; mmbt reads both into memory),
+# plus mmbt's tree path on the same inputs (mmbt_tree; its hits come in
+# bin order, so its output is not compared). One LSF job, so every number
+# comes from the same node:
 #
 #   cp target/release/mmbt target/bench/mmbt-$(git rev-parse --short HEAD)
 #   cd /lustre/.../mmbt_jobs    # compute nodes cannot write under /software
@@ -18,6 +22,9 @@
 #   dust   `mmft dust` intervals of the Adonis annua assembly (dmAdoAnnu1
 #          hap1, 14.1 Gb in 7,367 sequences), and 10 kb windows of it
 #          (`mmft windows -b`)
+#   sorted the synth files sorted by name, then start (LC_ALL=C sort); the
+#          dust files as they come, in the assembly's order, with that
+#          order as a genome file (`mmft len`, -g)
 # Each command runs once for the output check and the peak memory
 # (/usr/bin/time), then under hyperfine (1 warm-up, RUNS timed runs).
 # A quick check of the script itself: NA=20000 NB=100000 RUNS=1
@@ -31,6 +38,7 @@ MMFT=${MMFT:-/software/team301/user/mb39/.cargo/bin/mmft}
 HYPERFINE=${HYPERFINE:-/software/team301/user/mb39/.cargo/bin/hyperfine}
 T=${LSB_DJOB_NUMPROC:-6}
 RUNS=${RUNS:-3}
+SETS=${SETS:-tree sorted}
 NA=${NA:-1000000}
 NB=${NB:-10000000}
 export TMPDIR=/tmp
@@ -56,25 +64,34 @@ synth "$NA" 7 2000 > a.bed
 synth "$NB" 42 300 > b.bed
 "$MMFT" dust -j "$T" "$GENOME" > dust.bed
 "$MMFT" windows -j "$T" -W 10k -b "$GENOME" > win.bed
+if [[ " $SETS " == *" sorted "* ]]; then
+  LC_ALL=C sort -k1,1 -k2,2n -S 4G --parallel="$T" a.bed > as.bed
+  LC_ALL=C sort -k1,1 -k2,2n -S 4G --parallel="$T" b.bed > bs.bed
+  "$MMFT" len "$GENOME" > g.txt
+fi
 ls -l ./*.bed >&2
-wc -l a.bed b.bed dust.bed win.bed >&2
+wc -l ./*.bed >&2
 
 printf 'task\ttool\tthreads\tmean_s\tsd_s\tmin_s\tpeak_rss_mb\tsame_output\ta_lines\tb_lines\tout_lines\tnode\n' > "$OUT"
 
-# bench TASK A B BEDTOOLS_OPTIONS MMBT_COMMAND MMBT_OPTIONS
+# bench TASK A B BEDTOOLS_OPTIONS MMBT_COMMAND MMBT_OPTIONS [TREE_OPTIONS]
+# (TREE_OPTIONS: also time mmbt's tree path with these options)
 bench() {
-  local task=$1 a=$2 b=$3 bopts=$4 mcmd=$5 mopts=$6
+  local task=$1 a=$2 b=$3 bopts=$4 mcmd=$5 mopts=$6 topts=${7-}
   local la lb ref nout
   la=$(wc -l < "$a")
   lb=$(wc -l < "$b")
   ref=$("$BT" intersect -a "$a" -b "$b" $bopts | tee >(wc -l > n.txt) | md5sum | cut -c1-32)
   nout=$(cat n.txt)
   local tools=("bedtools|1|$BT intersect -a $a -b $b $bopts" "mmbt|1|$MMBT $mcmd $a $b $mopts -j 1" "mmbt|$T|$MMBT $mcmd $a $b $mopts -j $T")
+  [ -n "$topts" ] && tools+=("mmbt_tree|1|$MMBT $mcmd $a $b $topts -j 1" "mmbt_tree|$T|$MMBT $mcmd $a $b $topts -j $T")
   for t in "${tools[@]}"; do
     IFS='|' read -r tool th cmd <<< "$t"
     local same rss
     if [ "$tool" = bedtools ]; then
       same=ref
+    elif [ "$tool" = mmbt_tree ]; then
+      same=-
     else
       same=$($cmd | md5sum | cut -c1-32)
       [ "$same" = "$ref" ] && same=yes || same=NO
@@ -86,16 +103,30 @@ bench() {
   done
 }
 
-bench part_synth a.bed b.bed "" intersect ""
-bench whole_synth a.bed b.bed "-wa" intersect "--whole"
-bench join_synth a.bed b.bed "-wa -wb" join ""
-bench join_bp_synth a.bed b.bed "-wo" join "--bp"
-bench left_join_synth a.bed b.bed "-loj" join "--keep-unmatched"
-bench join_frac_synth a.bed b.bed "-wa -wb -f 0.5 -r" join "-f 0.5 -r"
-bench join_strand_synth a.bed b.bed "-wa -wb -s" join "-s"
-bench filter_synth a.bed b.bed "-u" filter ""
-bench filter_invert_synth a.bed b.bed "-v" filter "--invert"
-bench count_synth a.bed b.bed "-c" count ""
-bench count_win_dust win.bed dust.bed "-c" count ""
-bench join_dust_win dust.bed win.bed "-wa -wb" join ""
+if [[ " $SETS " == *" tree "* ]]; then
+  bench part_synth a.bed b.bed "" intersect ""
+  bench whole_synth a.bed b.bed "-wa" intersect "--whole"
+  bench join_synth a.bed b.bed "-wa -wb" join ""
+  bench join_bp_synth a.bed b.bed "-wo" join "--bp"
+  bench left_join_synth a.bed b.bed "-loj" join "--keep-unmatched"
+  bench join_frac_synth a.bed b.bed "-wa -wb -f 0.5 -r" join "-f 0.5 -r"
+  bench join_strand_synth a.bed b.bed "-wa -wb -s" join "-s"
+  bench filter_synth a.bed b.bed "-u" filter ""
+  bench filter_invert_synth a.bed b.bed "-v" filter "--invert"
+  bench count_synth a.bed b.bed "-c" count ""
+  bench count_win_dust win.bed dust.bed "-c" count ""
+  bench join_dust_win dust.bed win.bed "-wa -wb" join ""
+fi
+if [[ " $SETS " == *" sorted "* ]]; then
+  bench sorted_part_synth as.bed bs.bed "-sorted" intersect "--sorted" " "
+  bench sorted_join_synth as.bed bs.bed "-wa -wb -sorted" join "--sorted" " "
+  bench sorted_join_bp_synth as.bed bs.bed "-wo -sorted" join "--bp --sorted" "--bp"
+  bench sorted_left_join_synth as.bed bs.bed "-loj -sorted" join "--keep-unmatched --sorted" "--keep-unmatched"
+  bench sorted_join_frac_synth as.bed bs.bed "-wa -wb -f 0.5 -r -sorted" join "-f 0.5 -r --sorted" "-f 0.5 -r"
+  bench sorted_filter_synth as.bed bs.bed "-u -sorted" filter "--sorted" " "
+  bench sorted_filter_invert_synth as.bed bs.bed "-v -sorted" filter "--invert --sorted" "--invert"
+  bench sorted_count_synth as.bed bs.bed "-c -sorted" count "--sorted" " "
+  bench sorted_count_win_dust win.bed dust.bed "-c -sorted -g g.txt" count "--sorted -g g.txt" " "
+  bench sorted_join_dust_win dust.bed win.bed "-wa -wb -sorted -g g.txt" join "--sorted -g g.txt" " "
+fi
 column -t "$OUT" >&2

@@ -5,6 +5,7 @@ pub mod colops;
 pub mod intersect;
 pub mod merge;
 pub mod sort;
+pub mod sweep;
 
 use crate::ops::colops::is_numeric;
 use crate::parse::bed::Bed;
