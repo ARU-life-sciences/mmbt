@@ -6,7 +6,7 @@
 
 mod difftest;
 
-use difftest::{Agreed, Case, Rng, bedtools, check, merge_case, sort_case};
+use difftest::{Agreed, Case, INTERSECT_MODES, Rng, bedtools, check, intersect_case, merge_case, sort_case};
 use std::path::{Path, PathBuf};
 
 fn cases() -> u64 {
@@ -55,6 +55,11 @@ fn sort_matches_bedtools() {
     run("sort", 2_000_000, sort_case);
 }
 
+#[test]
+fn intersect_matches_bedtools() {
+    run("intersect", 3_000_000, intersect_case);
+}
+
 /// Hand-picked inputs: each was a difference once, or is a rule worth
 /// pinning down.
 #[test]
@@ -86,7 +91,26 @@ fn fixed_cases_match_bedtools() {
         mmbt: s(&["sort", "in.bed"]),
         bedtools: s(&["sort", "-i", "in.bed"]),
     };
-    let cases = [
+    // A against B in one output mode (an index into INTERSECT_MODES),
+    // with more options for both
+    let ix = |a: &str, b: &str, mode: usize, extra: &[&str]| {
+        let (mm, bm) = INTERSECT_MODES[mode];
+        let mut m = s(mm);
+        m.extend(s(&["a.bed", "b.bed"]));
+        let mut bt = s(&["intersect", "-a", "a.bed", "-b", "b.bed"]);
+        bt.extend(s(bm));
+        for x in extra {
+            let (mx, bx) = match *x {
+                "-header" => ("--header", "-header"),
+                "-sortout" => ("--sort-hits", "-sortout"),
+                x => (x, x),
+            };
+            m.push(mx.into());
+            bt.push(bx.into());
+        }
+        Case { files: vec![("a.bed".into(), a.as_bytes().to_vec()), ("b.bed".into(), b.as_bytes().to_vec())], mmbt: m, bedtools: bt }
+    };
+    let mut cases = vec![
         // zero-length records widen by a base each side
         merge("c\t5\t5\nc\t6\t8\nc\t10\t10\n", &[]),
         merge("c\t5\t5\nc\t6\t8\nc\t10\t10\n", &["-d", "-1"]),
@@ -121,7 +145,49 @@ fn fixed_cases_match_bedtools() {
         sort("c\t01\t5\nc\t1\t3\n"),
         sort("#h\nc\t5\t9\r\nb\t1\t2\r\n"),
         sort("c\t5\t9\n\nc\t1\t2\n\r\n"),
+        // B records in three bin levels: bedtools reports the finest first
+        ix("c\t0\t200000\n", "c\t0\t150000\tbig\nc\t16380\t16390\tacross\nc\t100000\t100001\tsmall\nc\t5\t6\tsmall2\n", 2, &[]),
+        ix("c\t0\t200000\n", "c\t0\t150000\tbig\nc\t16380\t16390\tacross\nc\t100000\t100001\tsmall\nc\t5\t6\tsmall2\n", 2, &["-sortout"]),
+        // -f is a float: 1/3 as a float equals 0.33333334 as a float
+        ix("c\t0\t3\n", "c\t2\t10\n", 1, &["-f", "0.33333334"]),
+        ix("c\t0\t3\n", "c\t2\t10\n", 1, &["-f", "0.3333334"]),
+        ix("c\t0\t10\n", "c\t0\t4\n", 1, &["-f", "0.5", "-F", "1.0", "-e"]),
+        ix("c\t0\t10\n", "c\t0\t6\n", 1, &["-f", "0.5", "-r"]),
+        // strands: BED3 and BED4 may be stranded and match nothing; BED5
+        // and bedGraph may not
+        ix("c\t0\t10\n", "c\t1\t5\n", 0, &["-s"]),
+        ix("c\t0\t10\t+\n", "c\t1\t5\t+\n", 0, &["-s"]),
+        ix("c\t0\t10\ta\t1\n", "c\t1\t5\n", 0, &["-s"]),
+        ix("c\t0\t10\ta\t1\t+\n", "c\t1\t5\t2.5\n", 0, &["-S"]),
+        ix("c\t0\t10\ta\t0\t+\nc\t0\t10\ta\t0\t.\n", "c\t1\t5\tb\t0\t+\nc\t2\t6\tb\t0\t-\nc\t3\t7\tb\t0\t.\n", 2, &["-s"]),
+        ix("c\t0\t10\ta\t0\t+\nc\t0\t10\ta\t0\t.\n", "c\t1\t5\tb\t0\t+\nc\t2\t6\tb\t0\t-\nc\t3\t7\tb\t0\t.\n", 2, &["-S"]),
+        // a BED12 file wants columns 7, 8 and 10 numeric on every line
+        ix("c\t0\t10\n", "c\t1\t5\tn\t0\t+\t1\t2\t0\t1\t4,\t0,\nc\t1\t5\tn\t0\t+\t1\t2\t0\tx\t4,\t0,\n", 0, &[]),
+        ix("c\t0\t10\n", "c\t1\t5\tn\t0\t+\t1\t2\t0\t1\t4,\t0,\nc\t1\t5\tn\t0\t+\t-1e3\t2\t0\t1\t4,\t0,\n", 0, &[]),
+        // headers come from A, even with nothing else to print
+        ix("#h1\nc\t0\t10\n", "c\t1\t5\n", 8, &["-header"]),
+        ix("#h1\n", "c\t1\t5\n", 0, &["-header"]),
+        // leading zeros print as numbers on both sides
+        ix("c\t01\t010\n", "c\t1e0\t05\tb\n", 2, &[]),
     ];
+    // zero-length records in A, in B and in both, in every mode
+    for (a, b) in [("c\t5\t5\tz\n", "c\t0\t10\tb\n"), ("c\t0\t10\ta\n", "c\t5\t5\tbz\n"), ("c\t5\t5\tz\n", "c\t5\t5\tbz\n"), ("c\t4\t5\n", "c\t5\t5\tbz\n"), ("c\t6\t7\n", "c\t5\t5\tbz\n"), ("c\t0\t0\n", "c\t0\t1\n")] {
+        for mode in 0..INTERSECT_MODES.len() {
+            cases.push(ix(a, b, mode, &[]));
+        }
+    }
+    // the empty B record of -loj and -wao, for each type of B file
+    for b in [
+        "c\t1\t2", "c\t1\t2\tn", "c\t1\t2\t3.5", "c\t1\t2\tn\t5", "c\t1\t2\tn\tx", "c\t1\t2\tn\t5\t+", "c\t1\t2\tn\t5\tq",
+        "c\t1\t2\tn\t5\t+\tp", "c\t1\t2\tn\t5\t+\tp\tq\tr\ts\tt", "c\t1\t2\tn\t5\t+\t1\t2\t0\t1\t1,\t0,", "c\t1\t2\tn\t5\t.\t3", "c\t1\t2\t+\t5\t-",
+    ] {
+        let b = format!("{b}\n");
+        cases.push(ix("x\t0\t10\ta\t1\t+\n", &b, 5, &[]));
+        cases.push(ix("x\t0\t10\ta\t1\t+\n", &b, 6, &[]));
+    }
+    // and for an empty B file
+    cases.push(ix("x\t0\t10\n", "", 5, &[]));
+    cases.push(ix("x\t0\t10\n", "#only a header\n", 6, &[]));
     let mut fails = Vec::new();
     for (i, c) in cases.iter().enumerate() {
         if let Err(e) = check(c, mmbt, &bt, &dir) {
@@ -144,5 +210,14 @@ fn accepted_where_bedtools_refuses() {
     let o = std::process::Command::new(mmbt).arg("sort").arg(&f).output().unwrap();
     assert!(o.status.success());
     assert_eq!(o.stdout, b"c\t1\t2\nc\t5\t9\n");
+    // bedtools intersect: "illegal bin number -1" for a zero-length B
+    // record at 0, which it cannot put in its bins; mmbt widens it to
+    // [-1, 1) as any other
+    let b = dir.join("b.bed");
+    std::fs::write(&f, "c\t0\t5\n").unwrap();
+    std::fs::write(&b, "c\t0\t0\tz\n").unwrap();
+    let o = std::process::Command::new(mmbt).arg("join").arg(&f).arg(&b).output().unwrap();
+    assert!(o.status.success());
+    assert_eq!(o.stdout, b"c\t0\t5\tc\t0\t0\tz\n");
     let _ = std::fs::remove_dir_all(&dir);
 }

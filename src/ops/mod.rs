@@ -2,11 +2,156 @@
 //! and writes what the matching bedtools 2.31.1 invocation prints.
 
 pub mod colops;
+pub mod intersect;
 pub mod merge;
 pub mod sort;
 
+use crate::ops::colops::is_numeric;
+use crate::parse::bed::Bed;
 use crate::rec::Rec;
 use memchr::memchr;
+
+/// The `col`th column (1-based) of a line, which must have it.
+#[inline]
+pub(crate) fn field(line: &[u8], col: usize) -> &[u8] {
+    let mut a = 0;
+    for _ in 1..col {
+        a += memchr(b'\t', &line[a..]).expect("the column was checked") + 1;
+    }
+    &line[a..memchr(b'\t', &line[a..]).map_or(line.len(), |i| a + i)]
+}
+
+/// The record type bedtools' type checker gives a BED file, from its
+/// column count and first record. It decides whether records have a
+/// strand and what an empty record looks like (`-loj`, `-wao`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BedType {
+    /// 3 columns (also an empty file)
+    Bed3,
+    /// 4 columns, the fourth not numeric
+    Bed4,
+    /// 4 columns, the fourth numeric
+    BedGraph,
+    /// 5 columns, the fifth numeric
+    Bed5,
+    /// 6 columns, the sixth `+`, `-`, `.` or `*`
+    Bed6,
+    /// 12 columns as BED12 (strand, numeric 7, 8 and 10)
+    Bed12,
+    /// 6 or more columns with a strand in the sixth, otherwise
+    Bed6Plus,
+    /// anything else
+    BedPlus,
+}
+
+impl BedType {
+    /// The type of `bed` (`bedtools`' `FileRecordTypeChecker`).
+    pub fn of(bed: &Bed) -> BedType {
+        let Some(r) = bed.recs.iter().next() else { return BedType::Bed3 };
+        let line = r.line(&bed.text);
+        let f = |c| field(line, c);
+        let strand = |c| matches!(f(c), b"+" | b"-" | b"." | b"*");
+        match bed.ncols {
+            3 => BedType::Bed3,
+            4 if is_numeric(f(4)) => BedType::BedGraph,
+            4 => BedType::Bed4,
+            5 if is_numeric(f(5)) => BedType::Bed5,
+            6 if strand(6) => BedType::Bed6,
+            12 if strand(6) && is_numeric(f(7)) && is_numeric(f(8)) && is_numeric(f(10)) => BedType::Bed12,
+            n if n >= 6 && strand(6) => BedType::Bed6Plus,
+            _ => BedType::BedPlus,
+        }
+    }
+
+    /// Whether records of this type carry a strand (column 6).
+    pub fn has_strand(self) -> bool {
+        matches!(self, BedType::Bed6 | BedType::Bed12 | BedType::Bed6Plus)
+    }
+
+    /// Whether bedtools allows `-s`/`-S` on a file of this type. Its
+    /// check (`recordTypeHasStrand`) asks whether the type is in a table,
+    /// not what the table says, so only BED5 and bedGraph files are
+    /// refused; BED3 and BED4 pass and match nothing.
+    pub fn strand_allowed(self) -> bool {
+        !matches!(self, BedType::Bed5 | BedType::BedGraph)
+    }
+
+    /// Appends the empty record bedtools prints for a file of this type
+    /// with `ncols` columns.
+    pub fn put_null(self, buf: &mut Vec<u8>, ncols: usize) {
+        buf.extend_from_slice(b".\t-1\t-1");
+        let dots = |buf: &mut Vec<u8>, n: usize| (0..n).for_each(|_| buf.extend_from_slice(b"\t."));
+        match self {
+            BedType::Bed3 => {}
+            BedType::Bed4 | BedType::BedGraph => buf.extend_from_slice(b"\t."),
+            BedType::Bed5 => buf.extend_from_slice(b"\t.\t-1"),
+            BedType::Bed6 => buf.extend_from_slice(b"\t.\t-1\t."),
+            BedType::Bed12 => {
+                buf.extend_from_slice(b"\t.\t-1\t.");
+                dots(buf, 6);
+            }
+            BedType::Bed6Plus | BedType::BedPlus => dots(buf, ncols.saturating_sub(3)),
+        }
+    }
+}
+
+/// The line number of the byte at `off` (for messages).
+pub(crate) fn line_of(text: &[u8], off: u64) -> usize {
+    memchr::memchr_iter(b'\n', &text[..off as usize]).count() + 1
+}
+
+/// bedtools reads columns 7, 8 and 10 (thickStart, thickEnd,
+/// blockCount) of every record of a file it types as BED12 with
+/// `str2chrPos`, and stops at one that is not a number. mmbt makes the
+/// same check, so that both refuse the same files.
+pub fn check_bed12(bed: &Bed) -> anyhow::Result<()> {
+    if BedType::of(bed) != BedType::Bed12 {
+        return Ok(());
+    }
+    for r in bed.recs.iter() {
+        let line = r.line(&bed.text);
+        for c in [7, 8, 10] {
+            let v = field(line, c);
+            if !crate::num::str2chrpos_reads(v) {
+                anyhow::bail!(
+                    "{}:{}: column {c} is {:?}, not a number, in a BED12 file (bedtools also refuses this)",
+                    bed.name,
+                    line_of(&bed.text, r.off()),
+                    String::from_utf8_lossy(v)
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Appends a record's line with its start and end replaced by `s` and
+/// `e` (bedtools printing a record with other coordinates), without a
+/// newline.
+#[inline]
+pub(crate) fn put_with_coords(buf: &mut Vec<u8>, text: &[u8], r: &Rec, s: i64, e: i64) {
+    let line = r.line(text);
+    let t1 = memchr(b'\t', line).expect("a record has three columns");
+    let t2 = t1 + 1 + memchr(b'\t', &line[t1 + 1..]).expect("a record has three columns");
+    let t3 = memchr(b'\t', &line[t2 + 1..]).map_or(line.len(), |i| t2 + 1 + i);
+    let mut b = itoa::Buffer::new();
+    buf.extend_from_slice(&line[..=t1]);
+    buf.extend_from_slice(b.format(s).as_bytes());
+    buf.push(b'\t');
+    buf.extend_from_slice(b.format(e).as_bytes());
+    buf.extend_from_slice(&line[t3..]);
+}
+
+/// Appends a record's line as bedtools prints the record (see
+/// [`put_line`]), without a newline.
+#[inline(always)]
+pub(crate) fn put_rec(buf: &mut Vec<u8>, text: &[u8], r: &Rec) {
+    if r.renumber() {
+        put_renumbered(buf, r.line(text), r);
+    } else {
+        buf.extend_from_slice(r.line(text));
+    }
+}
 
 /// Appends a record's line and a newline, as bedtools prints the record:
 /// the line itself, or, when the text writes a coordinate in a form
@@ -14,12 +159,7 @@ use memchr::memchr;
 /// end printed again.
 #[inline(always)]
 pub(crate) fn put_line(buf: &mut Vec<u8>, text: &[u8], r: &Rec) {
-    let line = r.line(text);
-    if r.renumber() {
-        put_renumbered(buf, line, r);
-    } else {
-        buf.extend_from_slice(line);
-    }
+    put_rec(buf, text, r);
     buf.push(b'\n');
 }
 

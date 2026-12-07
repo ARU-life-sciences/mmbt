@@ -1,7 +1,7 @@
 //! Long differential runs of mmbt against bedtools 2.31.1, with the
 //! generator of `tests/bedtools.rs`.
 //!
-//! `fuzz_bedtools MMBT merge|sort SEED ITERS [KEEP_DIR]` runs cases SEED ..
+//! `fuzz_bedtools MMBT merge|sort|intersect SEED ITERS [KEEP_DIR]` runs cases SEED ..
 //! SEED+ITERS-1 in a new directory under $TMPDIR (removed at the end) and
 //! prints one line of counts. A difference is printed in full, and its
 //! case is copied to KEEP_DIR/fail_SEED (default: the work directory,
@@ -18,13 +18,13 @@
 #[path = "../tests/difftest/mod.rs"]
 mod difftest;
 
-use difftest::{Agreed, Rng, bedtools, check, merge_case, sort_case};
+use difftest::{Agreed, Rng, bedtools, check, intersect_case, merge_case, sort_case};
 use std::path::PathBuf;
 
 fn main() {
     let a: Vec<String> = std::env::args().collect();
     if a.len() < 5 {
-        eprintln!("usage: fuzz_bedtools MMBT merge|sort SEED ITERS [KEEP_DIR]");
+        eprintln!("usage: fuzz_bedtools MMBT merge|sort|intersect SEED ITERS [KEEP_DIR]");
         std::process::exit(2);
     }
     // cases run in their own directory: the binary's path must be absolute
@@ -32,6 +32,7 @@ fn main() {
     let make = match a[2].as_str() {
         "merge" => merge_case,
         "sort" => sort_case,
+        "intersect" => intersect_case,
         c => {
             eprintln!("unknown command {c}");
             std::process::exit(2);

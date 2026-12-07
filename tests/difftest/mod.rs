@@ -136,6 +136,9 @@ struct Shape {
     maxlen: u64,
     zero_len: u64,
     crlf: bool,
+    /// whether a zero-length record may start at 0 (bedtools intersect
+    /// cannot bin one in B and stops; mmbt accepts it)
+    zero_at_origin: bool,
 }
 
 const CHROMS: [&str; 9] = ["chr1", "chr2", "chr10", "chrX", "scaffold_7", "c", "chrUn_KI270302v1", "chr1_alt", "Chr3"];
@@ -158,6 +161,7 @@ fn shape(r: &mut Rng, big: bool) -> Shape {
         maxlen: *r.pick(&[0, 5, 50, 1000, 100_000]),
         zero_len: *r.pick(&[0, 0, 10, 3]),
         crlf: r.chance(15),
+        zero_at_origin: true,
     }
 }
 
@@ -199,13 +203,23 @@ fn column(r: &mut Rng, c: usize, numeric_scores: bool, odd_numbers: bool) -> Str
 /// Returns the text and the number of columns.
 fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) -> (Vec<u8>, usize) {
     let numeric_scores = !r.chance(6);
+    // a numeric blockCount (column 10) makes a 12-column file BED12 to
+    // bedtools, which then wants it numeric on every line
+    let bed12 = r.chance(2);
     let strand_first = r.chance(8);
     let mut recs: Vec<(usize, u64, u64, Vec<String>)> = (0..s.n)
         .map(|_| {
             let c = r.below(s.chroms.len() as u64) as usize;
             let st = r.below(s.range);
+            let mut st = st;
             let len = if s.zero_len > 0 && r.chance(s.zero_len) { 0 } else { r.below(s.maxlen + 1) };
-            let extra: Vec<String> = (3..s.ncols).map(|i| column(r, i, numeric_scores, odd_numbers)).collect();
+            if len == 0 && st == 0 && !s.zero_at_origin {
+                st = 1;
+            }
+            let mut extra: Vec<String> = (3..s.ncols).map(|i| column(r, i, numeric_scores, odd_numbers)).collect();
+            if bed12 && s.ncols == 12 {
+                extra[6] = format!("{}", 1 + r.below(3));
+            }
             (c, st, st + len, extra)
         })
         .collect();
@@ -345,4 +359,91 @@ pub fn sort_case(r: &mut Rng) -> Case {
         b.push("-header".into());
     }
     Case { files, mmbt: m, bedtools: b }
+}
+
+/// The intersect output modes: mmbt's arguments, bedtools' options.
+pub const INTERSECT_MODES: [(&[&str], &[&str]); 10] = [
+    (&["intersect"], &[]),
+    (&["intersect", "--whole"], &["-wa"]),
+    (&["join"], &["-wa", "-wb"]),
+    (&["join", "--part"], &["-wb"]),
+    (&["join", "--bp"], &["-wo"]),
+    (&["join", "--keep-unmatched"], &["-loj"]),
+    (&["join", "--keep-unmatched", "--bp"], &["-wao"]),
+    (&["filter"], &["-u"]),
+    (&["filter", "--invert"], &["-v"]),
+    (&["count"], &["-c"]),
+];
+
+/// A random `intersect`, `join`, `filter` or `count` case: two files on
+/// mostly the same chromosomes and scale, so that records overlap, with
+/// lengths that put B records in every bin level now and then.
+pub fn intersect_case(r: &mut Rng) -> Case {
+    let big = r.chance(8);
+    let sa = shape(r, big);
+    let big_b = big || r.chance(4);
+    let mut sb = shape(r, big_b);
+    if !r.chance(8) {
+        sb.chroms = sa.chroms.clone();
+    }
+    if !r.chance(6) {
+        sb.range = sa.range;
+    }
+    if r.chance(6) {
+        // long records in every bin level; few of them, or every A record
+        // hits every B record and the output runs to 100 MB
+        sb.maxlen = *r.pick(&[1_000_000, 20_000_000]);
+        sb.n = sb.n.min(100);
+    }
+    sb.zero_at_origin = false;
+    let (sorted_a, sorted_b) = (r.chance(3), r.chance(3));
+    let (ta, _) = bed(r, &sa, sorted_a, true, true);
+    let (tb, _) = bed(r, &sb, sorted_b, true, true);
+    let (mode_m, mode_b) = *r.pick(&INTERSECT_MODES);
+    let mut m: Vec<String> = mode_m.iter().map(|s| s.to_string()).collect();
+    m.extend(["a.bed".into(), "b.bed".into()]);
+    let mut b: Vec<String> = ["intersect", "-a", "a.bed", "-b", "b.bed"].iter().map(|s| s.to_string()).collect();
+    b.extend(mode_b.iter().map(|s| s.to_string()));
+    let both = |m: &mut Vec<String>, b: &mut Vec<String>, x: &[&str]| {
+        m.extend(x.iter().map(|s| s.to_string()));
+        b.extend(x.iter().map(|s| s.to_string()));
+    };
+    const FRACS: [&str; 8] = ["0.1", "0.5", "1.0", "0.25", "0.333", "1e-9", "0.99", "0.6"];
+    match r.below(10) {
+        0 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-f", f]);
+        }
+        1 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-F", f]);
+        }
+        2 => {
+            let f = *r.pick(&FRACS);
+            both(&mut m, &mut b, &["-f", f, "-r"]);
+        }
+        3 => {
+            let (f, g) = (*r.pick(&FRACS), *r.pick(&FRACS));
+            both(&mut m, &mut b, &["-f", f, "-F", g]);
+            if r.chance(2) {
+                both(&mut m, &mut b, &["-e"]);
+            }
+        }
+        _ => {}
+    }
+    match r.below(8) {
+        0 => both(&mut m, &mut b, &["-s"]),
+        1 => both(&mut m, &mut b, &["-S"]),
+        _ => {}
+    }
+    let prints_hits = matches!(mode_b, [] | ["-wa"] | ["-wa", "-wb"] | ["-wb"] | ["-wo"] | ["-loj"] | ["-wao"]);
+    if prints_hits && r.chance(4) {
+        m.push("--sort-hits".into());
+        b.push("-sortout".into());
+    }
+    if r.chance(3) {
+        m.push("--header".into());
+        b.push("-header".into());
+    }
+    Case { files: vec![("a.bed".into(), ta), ("b.bed".into(), tb)], mmbt: m, bedtools: b }
 }

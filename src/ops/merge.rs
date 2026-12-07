@@ -26,6 +26,7 @@
 
 use crate::chrom::{ChromId, Chroms};
 use crate::ops::colops::{ColOps, is_numeric};
+use crate::ops::{check_bed12, field, line_of};
 use crate::par;
 use crate::parse::bed::{Bed, BedOpts, HeaderRule, is_header, read_bed};
 use crate::rec::{Rec, Strand};
@@ -68,22 +69,13 @@ pub struct MergeOpts {
 /// The start bedtools merges with (one less for a zero-length record).
 #[inline(always)]
 fn wstart(r: &Rec) -> i64 {
-    r.start as i64 - r.zero_len() as i64
+    r.wstart()
 }
 
 /// The end bedtools merges with (one more for a zero-length record).
 #[inline(always)]
 fn wend(r: &Rec) -> i64 {
-    (r.end as i64).saturating_add(r.zero_len() as i64)
-}
-
-/// The `col`th column (1-based) of a line.
-fn field(line: &[u8], col: usize) -> &[u8] {
-    let mut a = 0;
-    for _ in 1..col {
-        a += memchr(b'\t', &line[a..]).expect("the column was checked") + 1;
-    }
-    &line[a..memchr(b'\t', &line[a..]).map_or(line.len(), |i| a + i)]
+    r.wend()
 }
 
 /// Whether a stranded merge sees strands in this file, decided by its
@@ -107,10 +99,6 @@ pub fn strands_in(bed: &Bed) -> Result<bool> {
     Ok(has)
 }
 
-/// The line number of the record at byte `off` (for messages).
-fn line_of(text: &[u8], off: u64) -> usize {
-    memchr::memchr_iter(b'\n', &text[..off as usize]).count() + 1
-}
 
 /// A group being built.
 struct Open<'a> {
@@ -249,6 +237,7 @@ pub fn merge(input: Option<&Path>, out: &mut Out, opts: &MergeOpts) -> Result<()
     {
         bail!("column {} asked for, but {} has {} columns", ops.max_col(), bed.name, bed.ncols);
     }
+    check_bed12(&bed)?;
     let has_strands = stranded && strands_in(&bed)?;
     let d = opts.distance as i64;
     let mode = opts.strand;

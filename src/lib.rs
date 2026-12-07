@@ -27,6 +27,7 @@
 pub mod chrom;
 pub mod fmt;
 pub mod genome;
+pub mod index;
 pub mod num;
 pub mod ops;
 pub mod par;

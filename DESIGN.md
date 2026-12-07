@@ -65,12 +65,12 @@ src/fmt.rs          %g formatting (printf / iostream setprecision)
 src/scan.rs         tab/newline bitmasks, 64 bytes at a time (SSE2; SWAR elsewhere)
 src/rec.rs          Rec (32 bytes) and Recs (records in per-thread segments)
 src/sort.rs         LSD radix sort on starts; libstdc++ introsort and priority_queue copies
-src/index.rs        per-chromosome interval index for unsorted inputs (in-house)
+src/index.rs        per-chromosome implicit interval tree (cgranges layout, in-house)
 src/sweep.rs        sorted merge-join, checking sort order as it reads
-src/bins.rs         bedtools' UCSC bin numbers, to reproduce its hit order
 src/par.rs          batch pipeline: parallel workers, output written back in input order
-src/ops/            sort, merge (+ colops: -c/-o operations); to come: intersect/join/filter/count,
-                    subtract, complement, coverage, closest, window, windows, slop, flank, cluster, jaccard
+src/ops/            sort, merge (+ colops: -c/-o operations), intersect (intersect, join, filter,
+                    count; with bedtools' bin order); to come: subtract, complement, coverage,
+                    closest, window, windows, slop, flank, cluster, jaccard
 src/main.rs         clap definitions (one file while there are few commands)
 tests/bedtools.rs   differential tests: each mmbt command against its bedtools command
 tests/difftest/     their case generator and runner (also used by examples/fuzz_bedtools.rs)
@@ -134,9 +134,11 @@ The calling thread only writes finished buffers in batch order (`src/par.rs`, li
 `par::ordered`), so the output is byte-identical whatever the thread count.
 
 **Index.**
-- Per chromosome, B is sorted by start (radix sort) into separate start and end columns, with an
-  implicit augmented interval tree on top (cgranges/IITree layout: max end per subtree, no
-  pointers).
+- Per chromosome, B is sorted by start into one array of 32-byte nodes (start, end, max end of
+  the subtree, and a payload), read as an implicit augmented interval tree (cgranges/IITree
+  layout, no pointers). Two nodes to a cache line: a step down the tree reads one line. With three
+  separate columns instead, a 1M × 10M join took 9.5 s rather than 7.3 s (single runs on the
+  shared agentic1, so rough).
 - Challenger: AIList (Feng et al. 2019), which splits off long intervals and is usually faster
   when nesting is heavy. Both are written in-house, and the benchmark decides.
 - Chromosomes with fewer than about 32 intervals are scanned linearly.
@@ -152,8 +154,9 @@ split at chromosome boundaries, found by binary search over the lines, and the c
 swept in parallel. Which path runs is decided automatically (sortedness, sizes, `--sorted`,
 `--memory`); the output does not depend on it.
 
-**Hit order.** The bedtools bin key (level, bin, B record number) is computed only for A records
-with more than one hit, and those few hits are sorted with an insertion sort.
+**Hit order.** Each B record's bedtools bin key (level, bin) and record number are packed in the
+node's payload, so a hit is one `u64` and an A record's hits are put in bedtools' order by
+sorting those (`sort_unstable`; hits are few).
 
 **Sorting.** Each chromosome gets an LSD radix sort on start (u32 or u64 keys), in parallel
 across chromosomes. A linear scan then finds groups of tied starts. If every tie group is empty or
@@ -221,16 +224,19 @@ file a line is, which mmbt reads one way. Every input bedtools accepts gives the
   whitespace-only lines (bedtools errors; mmbt skips them); a 12-column file whose first record
   has non-numeric columns 7 and 8 (bedtools sort crashes in `stoll`; mmbt sorts it).
 - Blank or whitespace-only lines among the first data lines (bedtools errors; mmbt skips them).
+- `intersect` and the commands like it: a zero-length B record at 0 (bedtools stops, "illegal bin
+  number -1"; mmbt treats it as `[-1, 1)`). mmbt refuses `-r` and `-e` without `-f`, which
+  bedtools ignores, and B records ending past 34.3 Gb, where bedtools' bins break down.
 - When bedtools fails, mmbt fails too, but writes nothing: it checks the whole input before
   writing. bedtools may have flushed a header and part of its 16 KB output buffer by then.
 
-## Matching bedtools: what the source shows (2.29.1, to confirm on 2.31.1)
+## Matching bedtools: what the source shows (2.29.1; confirmed on 2.31.1 where marked)
 
 - **Hit order without `-sorted` follows bedtools' bins, not position.** `BinTree::getHits` walks
   8 bin levels from finest to coarsest (first shift 14, next shift 3, offsets
   `_binOffsetsExtended`; the 32678 written there, not 32768, is copied as is). At each level it
   walks bins in ascending order, and within a bin it keeps B's file order. `-sortout` sorts the
-  hits instead.
+  hits instead. Confirmed on 2.31.1 (fixed cases and the intersect differential tests).
 - **`sort` ties are unspecified.** `bedtools sort` puts each chromosome's records in a vector in
   input order and calls `std::sort` with `sortByStart`. That compares the start only, plus one for
   zero-length intervals (`bedFile.cpp`), with no tie-break and no stable sort. Records with the
@@ -244,7 +250,7 @@ file a line is, which mmbt reads one way. Every input bedtools accepts gives the
   plus a `zero_len` flag and widens only inside the overlap test, matching bedtools where it
   reports. A start of 0 gives -1, so it has to be handled.
 - **Touching intervals** (`minEnd == maxStart`) do not overlap unless one of them has zero length
-  (`Record::sameChromIntersects`).
+  (`Record::sameChromIntersects`). After widening, that is simply `bs < ae && as < be`.
 - **`-f`/`-F`/`-r` fractions use `float` (f32)**, not exact arithmetic:
   `(float)overlap / (float)len >= f`, with `f` itself parsed into a float. The brief's "integer
   arithmetic" would differ from bedtools near the boundary, so mmbt does the same f32 arithmetic
@@ -304,6 +310,52 @@ file a line is, which mmbt reads one way. Every input bedtools accepts gives the
   of either applies to all of the other; otherwise the counts must match). An empty result
   adds no tab.
 
+## intersect, join, filter and count: how they match bedtools 2.31.1
+
+These are the output modes of `bedtools intersect -a A -b B` without `-sorted` (`ops/intersect.rs`),
+read in the 2.31.1 source (`intersectFile`, `BinTree`, `Record`, `RecordOutputMgr`,
+`FileRecordTypeChecker`) and probed on 2026-12-06.
+- **B is held in memory**, one tree per chromosome (see Index above), over widened coordinates
+  (zero-length records as `[s-1, e+1)`). Each A record's query is then exactly bedtools' overlap
+  test. A is read whole and cut into 64K-record pieces, answered and printed in parallel and
+  written in order. In a piece whose records are not in order, the queries run in chromosome and
+  start order (neighbouring queries share tree nodes in the cache), the hits are kept per record,
+  and printing follows A's order.
+- **Hit order:** bedtools' bin level, bin number, then B's file order (above). The bin key is
+  computed once per B record. A zero-length B record at 0 (`[-1, 1)`) has no bin and makes
+  bedtools stop ("illegal bin number -1"); mmbt puts it in the coarsest bin. B records ending past
+  32678 << 20 (34.3 Gb), where bedtools' bins of different levels collide, are refused.
+- **What is printed** (`reportOverlapDetail`): the overlapping part is `max(a.start, b.wstart)`
+  to `min(a.end, b.wend)`: A's written coordinates against B's widened ones. So a zero-length A
+  prints itself, and a zero-length B inside A prints `[s-1, s+1)`. `-wo` counts `min - max` bases,
+  less 2 when B has zero length (so 0, -1 or -2 for touching cases); a zero-length A gets no
+  correction, because bedtools has already narrowed it back by then. Records print field by field,
+  as everywhere (`01` becomes `1`).
+- **The empty B record** of `-loj`/`-wao` depends on B's type, set by its first record: BED3
+  `. -1 -1`; BED4 and bedGraph add `.`; BED5 `. -1`; BED6 `. -1 .`; BED12 the BED6 fields then six
+  `.`; BED6-plus and other files a `.` for every column after the third. An empty B file counts
+  as BED3.
+- **Types** (`FileRecordTypeChecker`): 4 columns with a numeric fourth is bedGraph; 5 with a
+  numeric fifth BED5; 6 with `+ - . *` in column 6 BED6; 12 with that strand and numeric columns
+  7, 8 and 10 BED12; 6 or more with a strand BED6-plus; anything else BED-plus. Only BED6, BED12
+  and BED6-plus records carry a strand; elsewhere it is unknown, and an unknown strand never
+  matches under `-s`/`-S`.
+- **`-s`/`-S` refusals:** bedtools checks that every file "has strands" with
+  `recordTypeHasStrand`, which asks whether the type is a key of a table, not what the table says.
+  BED3 and BED4 are keys (with `false`), so they pass and then match nothing; BED5 and bedGraph
+  are missing, so they are refused. mmbt does the same, as `merge -s` already did.
+- **BED12 numbers:** in a file typed BED12, bedtools reads columns 7, 8 and 10 of every record
+  with `str2chrPos` and stops at one that is not a number (`[-]digits`, or digits with an exponent
+  `strtod` reads to the end). `check_bed12` makes the same check, for merge too.
+- **Fractions:** `-f`/`-F` are parsed as doubles and kept as floats; the test is
+  `(float)overlap / (float)len >= f` on widened lengths, `-r` copies `-f` to `-F`, `-e` takes
+  either. bedtools refuses `-F` with `-r`, and `-e` with `-F` but no `-f`.
+- **Headers:** `--header` prints A's header, also when nothing else is printed.
+- bedtools warns on stderr when chromosome names mix `chr1` and `1` styles; mmbt does not (stdout
+  is the same).
+- Not yet: `-split`, several B files (`-names`, `-filenames`, `-C`), `-sorted` and `-g`, GFF, VCF
+  and BAM inputs.
+
 ## Command line
 
 Positional inputs, one command per output mode, and the same flags everywhere.
@@ -312,8 +364,8 @@ Positional inputs, one command per output mode, and the same flags everywhere.
 |---|---|
 | `mmbt sort F [-g G]` | `sort -i F [-g G / -faidx G]` |
 | `mmbt merge F [-d N] [-s] [-c 5 -o mean]` | `merge -i F ...` |
-| `mmbt intersect A B` (the overlapping part of A) | `intersect -a A -b B` |
-| `mmbt join A B [--bp] [--keep-unmatched]` | `intersect -wa -wb` / `-wo` / `-loj` / `-wao` |
+| `mmbt intersect A B [--whole]` (the overlapping part of A, or all of it) | `intersect -a A -b B` / `-wa` |
+| `mmbt join A B [--bp] [--keep-unmatched] [--part]` | `intersect -wa -wb` / `-wo` / `-loj` / `-wao` / `-wb` |
 | `mmbt filter A B [--invert]` | `intersect -u` / `-v` |
 | `mmbt count A B` | `intersect -c` |
 | `mmbt subtract A B [--whole]` | `subtract` / `-A` |
@@ -399,9 +451,40 @@ about 70 bytes per input line here. A streaming merge (parse a chunk, merge, pri
 bring that down to a constant and is the obvious next step if inputs of hundreds of millions of
 lines matter; sort needs the whole input in any case, and uses a quarter of bedtools' memory.
 
+### intersect, join, filter and count against bedtools 2.31.1 (2026-12-06)
+
+`benches/intersect.sh` in bq job 112436 (node-13-11, 6 cores, load average about 195), binary
+`target/bench/mmbt-ix2`. Mean of 3 runs after a warm-up; peak memory in MB. Every mmbt output was
+byte-identical to bedtools'. Neither tool was given sorted input or `-sorted`. synth: A is 1M
+random BED6 lines (lengths 1 + exponential(2000)), B is 10M (lengths 1 + exponential(300)), on the
+same 24 chromosomes, unsorted. dust and win: the 14,254,628 `mmft dust` intervals of the Adonis
+annua assembly and its 1,412,982 10 kb windows. Results: `benches/results/intersect.2026-12-06.tsv`.
+
+| task (bedtools flags) | output lines | bedtools | mmbt 1 thread | mmbt 6 threads | memory: bedtools / mmbt 1 / mmbt 6 |
+|---|---|---|---|---|---|
+| synth `intersect` () | 7,950,107 | 47.8 s | 5.2 s | 2.6 s | 3,287 / 1,079 / 1,288 |
+| synth `intersect --whole` (`-wa`) | 7,950,107 | 43.4 s | 4.6 s | 2.3 s | 3,287 / 1,079 / 1,317 |
+| synth `join` (`-wa -wb`) | 7,950,107 | 51.3 s | 5.5 s | 2.7 s | 3,287 / 1,098 / 1,454 |
+| synth `join --bp` (`-wo`) | 7,950,107 | 50.3 s | 5.4 s | 2.6 s | 3,287 / 1,100 / 1,506 |
+| synth `join --keep-unmatched` (`-loj`) | 8,017,263 | 52.2 s | 5.2 s | 2.4 s | 3,287 / 1,098 / 1,448 |
+| synth `join -f 0.5 -r` | 256,804 | 45.1 s | 3.4 s | 1.8 s | 3,287 / 1,053 / 1,078 |
+| synth `join -s` | 3,974,927 | 49.4 s | 4.6 s | 2.4 s | 3,287 / 1,073 / 1,274 |
+| synth `filter` (`-u`) | 932,844 | 45.3 s | 3.7 s | 2.0 s | 3,287 / 1,062 / 1,113 |
+| synth `filter --invert` (`-v`) | 67,156 | 42.8 s | 3.7 s | 2.2 s | 3,287 / 1,060 / 1,095 |
+| synth `count` (`-c`) | 1,000,000 | 39.1 s | 3.2 s | 1.7 s | 3,287 / 1,062 / 1,110 |
+| `count` A win, B dust (`-c`) | 1,412,982 | 12.1 s | 2.9 s | 2.0 s | 4,728 / 1,385 / 1,408 |
+| `join` A dust, B win (`-wa -wb`) | 14,298,946 | 30.0 s | 3.5 s | 1.1 s | 529 / 989 / 1,032 |
+
+mmbt is 4-13x faster on one thread and 6-27x on six. Six threads only about halve the one-thread
+time on synth; where the rest goes has not been measured yet (the node was heavily loaded, and
+hyperfine flagged outliers in four tasks). mmbt holds both files in memory and bedtools only B, so
+in the last row, where A is ten times the size of B, mmbt uses about twice bedtools' memory. In
+every other row it uses a third or less. Streaming A in pieces would make mmbt's memory depend on
+B alone; that belongs with the sweep path.
+
 ## Testing
 
-What exists (`cargo test`, 28 unit tests plus doctests; `examples/fuzz_parse.rs`):
+What exists (`cargo test`, 51 unit tests plus doctests; `examples/fuzz_parse.rs`):
 - `parse::bed` against a deliberately naive parser (split on `\n` and `\t`) on 3,000 random and
   corrupted texts, each parsed in 1, 2, 3 and 7 parts. It was checked to fail on a planted bug in
   the leading-zero test.
@@ -425,15 +508,31 @@ stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOL
   23 operations, `--delim`, `--prec`.
 - `sort`: unsorted files of the same kinds, with `-g` (names, or `.fai`-like, given to bedtools as
   `-g` or `-faidx`) and `--header`.
-- Fixed cases for each rule found by probing, and one test for an input mmbt accepts where
-  bedtools refuses.
+- `intersect`, `join`, `filter`, `count`: an A and a B file of those kinds, on mostly the same
+  chromosomes and scale, sorted or not; now and then B records of 1-20 Mb, which land in every bin
+  level. Half the 12-column files are BED12 to bedtools. Each case takes one of the ten output
+  modes, sometimes `-f`, `-F`, `-f -r` or `-f -F [-e]`, `-s` or `-S`, `--sort-hits` and
+  `--header`. B never has a zero-length record at 0 (bedtools cannot bin it).
+- Fixed cases for each rule found by probing (for intersect: zero-length records on either side in
+  all ten modes, the empty B record for twelve kinds of B file, bin order, float fractions, the
+  strand refusals, BED12 numbers), and tests for inputs mmbt accepts where bedtools refuses.
 - On 2026-12-06: 2,000 cases per command, 0 differences (merge: 1,512 with output, 254 empty on
-  both sides, 234 failed on both; sort: 2,000 with output).
+  both sides, 234 failed on both; sort: 2,000 with output). Intersect, after its two fixes below:
+  2,000 cases, 0 differences (1,452 with output, 434 empty on both sides, 114 failed on both).
 - Long runs: `examples/fuzz_bedtools.rs` as LSF arrays (submit from Lustre: /software is
   read-only on compute nodes, so jobs there lose their logs). Merge: the first 400,000 cases
   found the `stdev` FMA difference above, now a fixed case in `tests/bedtools.rs`. After the
   fix, on 2026-12-06: merge 8 × 50,000 new cases, 0 differences (308,899 with output, 46,316
   empty on both sides, 44,785 failed on both); sort 6 × 50,000 cases, 0 differences.
+- Intersect: the first local runs found a missed hit (the tree's rightmost-node step in
+  `cr_index_core` was ported wrongly; the tree test now tries every size up to 700, and failed on
+  the old code) and bedtools' BED12 and `-s` refusals (now `check_bed12` and
+  `BedType::strand_allowed`). Then, on 2026-12-06, 16 × 25,000 intersect cases, 0 differences
+  (283,192 with output, 94,776 empty on both sides, 22,032 failed on both), and 4 × 25,000 merge
+  cases with the BED12 generator, 0 differences (77,591 with output). That build packed the tree
+  in three columns and queried in A's order. The final build (32-byte nodes, reordered queries,
+  the benchmarked `mmbt-ix2`) passed 1,000 local cases per command, then 8 × 25,000 new intersect
+  cases, 0 differences (141,557 with output, 47,308 empty on both sides, 11,135 failed on both).
 
 Still to come, as the brief says, with the `testing` skill:
 - Differential tests for the commands still to be built, and on real inputs.
@@ -452,8 +551,11 @@ Still to come, as the brief says, with the `testing` skill:
    `merge` (all of `-d`, `-s`, `-S`, `-c/-o` with 23 operations, `--delim`, `--prec`,
    `--header`), with differential tests. The benchmark against bedtools is
    `benches/sort_merge.sh`; its first results go in `benches/results/` and the log above.
-3. Index, sweep and bin order; `intersect`, `join`, `filter` and `count` on both paths, with
-   differential and property tests.
+3. **Index path done 2026-12-06 (branch `intersect`):** the implicit interval tree, bedtools' bin
+   order, and `intersect`, `join`, `filter` and `count` with every output mode, `-f/-F/-r/-e`,
+   `-s/-S`, `--sort-hits` and `--header`; differential tests, fixed cases, LSF fuzz arrays and
+   `benches/intersect.sh`. Still to come: the sweep path (`-sorted`, `-g`), several B files,
+   `-split`.
 4. A benchmark job against bedtools and bedder; settle the tree vs AIList and the u32
    experiment.
 5. The other v0.1 commands, one by one, each with its differential tests.

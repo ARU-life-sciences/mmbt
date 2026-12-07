@@ -126,6 +126,20 @@ impl Rec {
         self
     }
 
+    /// The start bedtools tests overlaps with: one less for a zero-length
+    /// record (so `-1` is possible).
+    #[inline(always)]
+    pub fn wstart(&self) -> i64 {
+        self.start as i64 - self.zero_len() as i64
+    }
+
+    /// The end bedtools tests overlaps with: one more for a zero-length
+    /// record.
+    #[inline(always)]
+    pub fn wend(&self) -> i64 {
+        self.end as i64 + self.zero_len() as i64
+    }
+
     /// Length in bases.
     #[inline(always)]
     pub fn bases(&self) -> u64 {
@@ -222,5 +236,7 @@ mod tests {
         assert!(!r.after_blank());
         let r = r.with_after_blank();
         assert!(r.after_blank() && r.strand() == Strand::Plus && r.off() == 0 && !r.renumber());
+        let z = Rec::new(ChromId(0), 0, 0, 0, 1, Strand::Unknown, false);
+        assert_eq!((z.wstart(), z.wend(), r.wstart(), r.wend()), (-1, 1, 1, 9));
     }
 }

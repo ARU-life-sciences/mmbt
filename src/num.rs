@@ -143,9 +143,38 @@ pub fn parse_coord_str2chrpos(s: &[u8]) -> Option<u64> {
     (v > -1.0 && v < 9_223_372_036_854_775_808.0).then(|| v.trunc().max(0.0) as u64)
 }
 
+/// Whether bedtools' `str2chrPos` reads `s` without stopping with
+/// "illegal number": `-`, then digits (none is fine: it reads 0), or
+/// digits and an exponent that `strtod` reads to the end (`1e3`, `-2E+5`;
+/// any size). The value does not matter here; this is for the fields
+/// bedtools converts but mmbt does not use (BED12 columns 7, 8 and 10).
+pub fn str2chrpos_reads(s: &[u8]) -> bool {
+    let rest = s.strip_prefix(b"-").unwrap_or(s);
+    let d = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+    if d == rest.len() {
+        return true;
+    }
+    if d == 0 || !matches!(rest[d], b'e' | b'E') {
+        return false;
+    }
+    let exp = &rest[d + 1..];
+    let exp = exp.strip_prefix(b"+").or_else(|| exp.strip_prefix(b"-")).unwrap_or(exp);
+    !exp.is_empty() && exp.iter().all(u8::is_ascii_digit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn str2chrpos_reads_as_bedtools() {
+        for s in ["", "-", "0", "-5", "007", "1e3", "-1E+05", "1e400", "1e-3", "99999999999999999999"] {
+            assert!(str2chrpos_reads(s.as_bytes()), "{s}");
+        }
+        for s in ["v0", "+1", " 1", "1 ", "1.5", ".5", "1e", "1e+", "e5", "-e5", "1e3x", "1.5e3", "0x10", "--1"] {
+            assert!(!str2chrpos_reads(s.as_bytes()), "{s}");
+        }
+    }
 
     #[test]
     fn str2chrpos_forms() {
