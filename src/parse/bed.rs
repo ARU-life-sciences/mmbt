@@ -668,16 +668,21 @@ pub struct Bed {
     pub header: Vec<(usize, usize)>,
 }
 
-/// Reads a BED file (`None` or `-` for stdin; plain, gzip, BGZF or zstd)
-/// on `threads` threads, adding new chromosome names to `chroms`. Errors
+/// Reads a BED file (`-` for stdin; plain, gzip, BGZF or zstd) on
+/// `threads` threads, adding new chromosome names to `chroms`. Errors
 /// name the file and line.
-pub fn read_bed(
+pub fn read_bed(path: impl AsRef<Path>, chroms: &mut Chroms, opts: BedOpts, threads: usize) -> anyhow::Result<Bed> {
+    read_bed_at(crate::text::file_or_stdin(path.as_ref()), chroms, opts, threads)
+}
+
+/// [`read_bed`], with `None` for stdin.
+pub(crate) fn read_bed_at(
     path: Option<&Path>,
     chroms: &mut Chroms,
     opts: BedOpts,
     threads: usize,
 ) -> anyhow::Result<Bed> {
-    let text = Text::load(path, threads)?;
+    let text = Text::load_at(path, threads)?;
     let name = display_name(path);
     let p = parse_bed(&text, chroms, opts, threads)
         .map_err(|e| anyhow::anyhow!("{name}:{}: {}", e.line, e.kind))?;

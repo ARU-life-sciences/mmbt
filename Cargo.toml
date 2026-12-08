@@ -10,8 +10,9 @@ keywords = ["bed", "intervals", "bedtools", "genomics", "bioinformatics"]
 categories = ["command-line-utilities", "science", "parser-implementations"]
 documentation = "https://docs.rs/mmbt"
 repository = "https://github.com/ARU-life-sciences/mmbt"
+readme = "README.md"
 # all that goes to crates.io, whatever else is in the working tree
-include = ["/src", "/tests", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md"]
+include = ["/src", "/tests", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md", "/DESIGN.md"]
 
 [dependencies]
 anyhow = "1.0.94"
@@ -42,6 +43,21 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# The profile that 'cargo dist' will build with
+[profile.dist]
+inherits = "release"
+
+# Config for 'dist'
+[workspace.metadata.dist]
+# The preferred dist version to use in CI (Cargo.toml SemVer syntax)
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# The installers to generate for each app
+installers = []
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
 
 # release speed, but panics unwind (so the fuzzers can catch and count
 # them) and overflow checks and debug assertions are on

@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// Reads a genome file into a new [`Chroms`] table, in file order with
 /// lengths. A FASTA (first byte `>`) is read through its `.fai`.
 pub fn read_genome(path: &Path) -> Result<Chroms> {
-    let text = Text::load(Some(path), 1)?;
+    let text = Text::load(path, 1)?;
     if text.first() == Some(&b'>') {
         let fai = fai_path(path);
         if !fai.is_file() {

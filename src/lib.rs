@@ -5,7 +5,8 @@
 //! library alone, depend on it with `default-features = false`.
 //!
 //! Inputs are plain, gzip, BGZF or zstd (sniffed from the bytes, not the
-//! name), from a file or `-` for stdin. Plain files are memory-mapped, and
+//! name), from a file or `-` for stdin: every path argument takes
+//! anything path-like (`"a.bed"`, a `&Path`, a `PathBuf`). Plain files are memory-mapped, and
 //! a [`Rec`] holds only its interval, chromosome id and where its line is,
 //! so nothing is copied.
 //!
@@ -17,13 +18,12 @@
 //!
 //! ```no_run
 //! use mmbt::{IntersectOpts, Mode, Out, intersect};
-//! use std::path::Path;
 //!
 //! // bedtools intersect -a a.bed -b b.bed -wa -wb -sorted > hits.bed
 //! let mut opts = IntersectOpts::new(Mode::Join);
 //! opts.sorted = true;
 //! let mut out = Out::open("hits.bed", 4)?;
-//! intersect(Some(Path::new("a.bed")), Some(Path::new("b.bed")), &mut out, &opts)?;
+//! intersect("a.bed", "b.bed", &mut out, &opts)?;
 //! out.finish()?;
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```

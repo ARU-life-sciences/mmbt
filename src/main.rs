@@ -65,8 +65,9 @@ impl Io {
         self.threads.unwrap_or_else(mmbt::default_threads).max(1)
     }
 
-    fn input(&self) -> Option<&std::path::Path> {
-        self.file.as_deref().filter(|p| p.as_os_str() != "-")
+    /// The input: `-` (stdin) when none is given.
+    fn input(&self) -> &std::path::Path {
+        self.file.as_deref().unwrap_or(std::path::Path::new("-"))
     }
 
     fn out(&self) -> Result<Out> {
@@ -349,10 +350,8 @@ fn parse_fraction(s: &str) -> Result<f32, String> {
 /// Runs one of the overlap commands.
 fn overlap(io: Pair, overlap: Overlap, mode: Mode, sort_hits: bool) -> Result<()> {
     let opts = overlap.opts(mode, sort_hits, io.threads());
-    let input = |p: &PathBuf| Some(p.as_path()).filter(|p| p.as_os_str() != "-").map(|p| p.to_path_buf());
-    let (a, b) = (input(&io.a), input(&io.b));
     let mut out = io.out()?;
-    intersect(a.as_deref(), b.as_deref(), &mut out, &opts)?;
+    intersect(&io.a, &io.b, &mut out, &opts)?;
     out.finish().context("writing the output")
 }
 
@@ -406,7 +405,7 @@ fn run() -> Result<()> {
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
             for f in &files {
                 let mut chroms = Chroms::new();
-                let bed = read_bed(Some(f), &mut chroms, BedOpts { strand, ..BedOpts::default() }, threads)?;
+                let bed = read_bed(f, &mut chroms, BedOpts { strand, ..BedOpts::default() }, threads)?;
                 let renumbered = bed.recs.iter().filter(|r| r.renumber()).count();
                 let bases: u64 = bed.recs.iter().map(|r| r.bases()).sum();
                 writeln!(

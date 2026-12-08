@@ -38,7 +38,7 @@ use crate::index::{Node, Tree};
 use crate::ops::sweep::{Keep, Package, SweepOpts, sweep};
 use crate::ops::{BedType, check_bed12, line_of, pieces, put_header, put_rec, put_with_coords};
 use crate::par;
-use crate::parse::bed::{BedOpts, HeaderRule, read_bed};
+use crate::parse::bed::{BedOpts, HeaderRule, read_bed_at};
 use crate::pipe::{Halt, HaltOnPanic, Pool, Slots};
 use crate::rec::{Rec, Recs, Strand};
 use crate::sort::std_sort;
@@ -426,8 +426,9 @@ impl Emit<'_> {
 }
 
 /// `bedtools intersect -a A -b B` with the options `opts` stands for:
-/// reads both (`None` for stdin, at most one of them) and writes to `out`.
-pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &IntersectOpts) -> Result<()> {
+/// reads both (`-` for stdin, at most one of them) and writes to `out`.
+pub fn intersect(a: impl AsRef<Path>, b: impl AsRef<Path>, out: &mut Out, opts: &IntersectOpts) -> Result<()> {
+    let (a, b) = (crate::text::file_or_stdin(a.as_ref()), crate::text::file_or_stdin(b.as_ref()));
     let stdin = |p: Option<&Path>| p.is_none_or(|p| p.as_os_str() == "-");
     if stdin(a) && stdin(b) {
         bail!("A and B cannot both be stdin");
@@ -455,9 +456,9 @@ pub fn intersect(a: Option<&Path>, b: Option<&Path>, out: &mut Out, opts: &Inter
     if opts.sorted {
         return intersect_sorted(a, b, out, opts, chroms, in_genome, (fa, fb), bopts);
     }
-    let mut bbed = read_bed(b, &mut chroms, bopts, threads)?;
+    let mut bbed = read_bed_at(b, &mut chroms, bopts, threads)?;
     let b_chroms = chroms.len();
-    let abed = read_bed(a, &mut chroms, bopts, threads)?;
+    let abed = read_bed_at(a, &mut chroms, bopts, threads)?;
     // without --sorted bedtools only checks that the genome file has every
     // chromosome
     if let Some(g) = &opts.genome

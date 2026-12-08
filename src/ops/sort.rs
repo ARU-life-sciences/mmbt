@@ -19,7 +19,7 @@
 use crate::chrom::{ChromId, Chroms};
 use crate::ops::{pieces, put_header, put_line};
 use crate::par;
-use crate::parse::bed::{BedOpts, HeaderRule, read_bed};
+use crate::parse::bed::{BedOpts, HeaderRule, read_bed_at};
 use crate::rec::{Rec, Recs};
 use crate::sort::order_by_start;
 use crate::text::Text;
@@ -121,7 +121,7 @@ pub fn sort_order(g: &Grouped, text: &[u8], threads: usize) -> Vec<u32> {
 /// non-empty line up to its first tab. A FASTA (first byte `>`) is read
 /// through its `.fai`. A name listed twice is an error.
 pub fn read_names(path: &Path) -> Result<Vec<Box<[u8]>>> {
-    let text = Text::load(Some(path), 1)?;
+    let text = Text::load(path, 1)?;
     if text.first() == Some(&b'>') {
         let mut fai = path.as_os_str().to_owned();
         fai.push(".fai");
@@ -180,13 +180,14 @@ pub fn chrom_order(chroms: &Chroms, g: &Grouped, names: Option<(&[Box<[u8]>], &P
 /// Records per output piece.
 const PIECE: usize = 1 << 16;
 
-/// `bedtools sort`: reads `input` (`None` for stdin) and writes the sorted
+/// `bedtools sort`: reads `input` (`-` for stdin) and writes the sorted
 /// records to `out`.
-pub fn sort(input: Option<&Path>, out: &mut Out, opts: &SortOpts) -> Result<()> {
+pub fn sort(input: impl AsRef<Path>, out: &mut Out, opts: &SortOpts) -> Result<()> {
+    let input = crate::text::file_or_stdin(input.as_ref());
     let threads = opts.threads.max(1);
     let names = opts.genome.as_deref().map(read_names).transpose()?;
     let mut chroms = Chroms::new();
-    let bed = read_bed(input, &mut chroms, BedOpts { strand: false, header: HeaderRule::Old }, threads)?;
+    let bed = read_bed_at(input, &mut chroms, BedOpts { strand: false, header: HeaderRule::Old }, threads)?;
     let text: &[u8] = &bed.text;
     let g = group_by_chrom(&bed.recs, chroms.len());
     let order = chrom_order(&chroms, &g, names.as_deref().zip(opts.genome.as_deref()))

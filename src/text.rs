@@ -37,6 +37,11 @@ pub fn display_name(path: Option<&Path>) -> String {
     }
 }
 
+/// `path`, or `None` for `-` (stdin).
+pub(crate) fn file_or_stdin(path: &Path) -> Option<&Path> {
+    (path.as_os_str() != "-").then_some(path)
+}
+
 fn is_stdin(path: Option<&Path>) -> bool {
     path.is_none_or(|p| p.as_os_str() == "-")
 }
@@ -47,11 +52,16 @@ fn mmft_path(path: Option<&Path>) -> &Path {
 }
 
 impl Text {
-    /// The text of `path` (`None` or `-` for stdin). A plain regular file
-    /// is mapped (it must not be changed while it is read, as with any
-    /// tool that maps files); anything else is decompressed on `threads`
-    /// threads where the format allows.
-    pub fn load(path: Option<&Path>, threads: usize) -> Result<Text> {
+    /// The text of `path` (`-` for stdin). A plain regular file is mapped
+    /// (it must not be changed while it is read, as with any tool that
+    /// maps files); anything else is decompressed on `threads` threads
+    /// where the format allows.
+    pub fn load(path: impl AsRef<Path>, threads: usize) -> Result<Text> {
+        Text::load_at(file_or_stdin(path.as_ref()), threads)
+    }
+
+    /// [`Text::load`], with `None` for stdin.
+    pub(crate) fn load_at(path: Option<&Path>, threads: usize) -> Result<Text> {
         if let Some(p) = path.filter(|_| !is_stdin(path)) {
             let f = File::open(p).with_context(|| format!("cannot open {}", p.display()))?;
             let meta = f.metadata().with_context(|| format!("cannot read {}", p.display()))?;
@@ -86,6 +96,7 @@ impl Text {
 
 /// Reads a stream in chunks that each end at a line end (the last chunk
 /// may lack its final newline), so chunks can be parsed independently.
+#[doc(hidden)]
 pub struct Chunks {
     src: Box<dyn Read + Send>,
     carry: Vec<u8>,

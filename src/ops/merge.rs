@@ -28,7 +28,7 @@ use crate::chrom::{ChromId, Chroms};
 use crate::ops::colops::{ColOps, is_numeric};
 use crate::ops::{check_bed12, field, line_of};
 use crate::par;
-use crate::parse::bed::{Bed, BedOpts, HeaderRule, is_header, read_bed};
+use crate::parse::bed::{Bed, BedOpts, HeaderRule, is_header, read_bed_at};
 use crate::rec::{Rec, Strand};
 use crate::sort::StdPriorityQueue;
 use anyhow::{Result, bail};
@@ -241,13 +241,14 @@ fn closer<'a, 'b>(printer: &'b mut Printer<'a>, buf: &'b mut Vec<u8>) -> impl Fn
 /// Records per output piece (about).
 const PIECE: usize = 1 << 16;
 
-/// `bedtools merge`: reads `input` (`None` for stdin) and writes the merged
+/// `bedtools merge`: reads `input` (`-` for stdin) and writes the merged
 /// intervals to `out`.
-pub fn merge(input: Option<&Path>, out: &mut Out, opts: &MergeOpts) -> Result<()> {
+pub fn merge(input: impl AsRef<Path>, out: &mut Out, opts: &MergeOpts) -> Result<()> {
+    let input = crate::text::file_or_stdin(input.as_ref());
     let threads = opts.threads.max(1);
     let stranded = opts.strand != StrandMode::Any;
     let mut chroms = Chroms::new();
-    let bed = read_bed(input, &mut chroms, BedOpts { strand: stranded, header: HeaderRule::New }, threads)?;
+    let bed = read_bed_at(input, &mut chroms, BedOpts { strand: stranded, header: HeaderRule::New }, threads)?;
     let text: &[u8] = &bed.text;
     if let Some(ops) = &opts.ops
         && !bed.recs.is_empty()

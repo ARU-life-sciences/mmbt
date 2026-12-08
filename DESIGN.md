@@ -50,7 +50,8 @@ mmbt relies on it.
     feature) for `mmft::io::input::open`, which sniffs plain, gzip, BGZF, zstd or stdin and
     inflates BGZF and gzip on several threads, and for `mmft::Out`, the buffered writer that
     writes BGZF for `--output x.gz`. Since 0.7 both take a path, with `-` for stdin or stdout;
-    mmbt's own functions still take `Option<&Path>` and convert (`text.rs`, `main.rs`).
+    so do mmbt's public functions (`sort`, `merge`, `intersect`, `read_bed`, `Text::load`, any
+    path-like argument); inside, `None` stands for stdin (`text::file_or_stdin`).
   - memchr, memmap2, itoa, anyhow; clap only with the `cli` feature. Threads are std scoped
     threads (`par.rs`); rayon is not used.
   - Written here rather than taken from crates: a fast hasher for chromosome names, integer
