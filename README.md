@@ -10,7 +10,9 @@ cargo install mmbt    # the mmbt command
 cargo add mmbt        # the library
 ```
 
-Binaries for Linux, macOS and Windows are attached to each [GitHub release](https://github.com/ARU-life-sciences/mmbt/releases).
+Binaries for Linux (x86_64), macOS (Intel) and Windows are attached to each
+[GitHub release](https://github.com/ARU-life-sciences/mmbt/releases). On Apple Silicon, use
+`cargo install mmbt` for a native build (the Intel binary also runs, through Rosetta).
 
 ## Command line
 
