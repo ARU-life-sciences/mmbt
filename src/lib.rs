@@ -9,6 +9,27 @@
 //! a [`Rec`] holds only its interval, chromosome id and where its line is,
 //! so nothing is copied.
 //!
+//! Each command is a function that reads its inputs and writes what the
+//! matching bedtools 2.31.1 command line prints, byte for byte: [`sort`],
+//! [`merge`] and [`intersect`] (all ten of its output modes, see
+//! [`Mode`]). They write to an [`Out`]: stdout (`-`), a file, or BGZF for
+//! a name ending in `.gz`.
+//!
+//! ```no_run
+//! use mmbt::{IntersectOpts, Mode, Out, intersect};
+//! use std::path::Path;
+//!
+//! // bedtools intersect -a a.bed -b b.bed -wa -wb -sorted > hits.bed
+//! let mut opts = IntersectOpts::new(Mode::Join);
+//! opts.sorted = true;
+//! let mut out = Out::open("hits.bed", 4)?;
+//! intersect(Some(Path::new("a.bed")), Some(Path::new("b.bed")), &mut out, &opts)?;
+//! out.finish()?;
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
+//!
+//! The parser on its own:
+//!
 //! ```
 //! use mmbt::{Chroms, parse::bed::{parse_bed, BedOpts}};
 //!
@@ -25,20 +46,35 @@
 #![warn(missing_docs)]
 
 pub mod chrom;
-pub mod fmt;
 pub mod genome;
-pub mod index;
-pub mod num;
 pub mod ops;
-pub mod par;
 pub mod parse;
 pub mod rec;
-mod scan;
-pub mod sort;
 pub mod text;
+
+// building blocks, public for the benchmarks and fuzzers, not a stable API
+#[doc(hidden)]
+pub mod fmt;
+#[doc(hidden)]
+pub mod index;
+#[doc(hidden)]
+pub mod num;
+#[doc(hidden)]
+pub mod par;
+mod pipe;
+mod scan;
+#[doc(hidden)]
+pub mod sort;
+mod stream;
 
 pub use chrom::{ChromId, Chroms};
 pub use genome::read_genome;
+pub use mmft::io::output::Out;
+pub use ops::colops::ColOps;
+pub use ops::intersect::{IntersectOpts, Mode, StrandRule, intersect};
+pub use ops::merge::{MergeOpts, StrandMode, merge};
+pub use ops::sort::{SortOpts, sort};
+pub use parse::bed::{Bed, BedOpts, read_bed};
 pub use rec::{Rec, Strand};
 pub use text::Text;
 

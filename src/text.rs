@@ -112,11 +112,13 @@ impl Chunks {
     pub fn next_into(&mut self, buf: &mut Vec<u8>) -> io::Result<bool> {
         buf.clear();
         buf.append(&mut self.carry);
+        // grown for a line longer than the chunk size, for this chunk only
+        let mut size = self.size;
         loop {
             if self.eof {
                 return Ok(!buf.is_empty());
             }
-            let want = self.size.max(buf.len() + 1);
+            let want = size.max(buf.len() + 1);
             let have = buf.len();
             buf.resize(want, 0);
             let mut n = have;
@@ -143,7 +145,7 @@ impl Chunks {
                 return Ok(true);
             }
             // no line end yet: read more into this chunk
-            self.size = self.size.max(buf.len() * 2);
+            size = size.max(buf.len() * 2);
         }
     }
 }
@@ -188,6 +190,20 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_long_line_grows_only_its_own_chunk() {
+        // a 5,000-byte line among 20-byte ones, in chunks of 64 bytes
+        let short = b"chr1\t100000\t2000000\n";
+        let mut data = short.repeat(10);
+        data.extend_from_slice(&[b'x'; 4999]);
+        data.push(b'\n');
+        data.extend_from_slice(&short.repeat(30));
+        let cs = chunks_of(&data, 64, 1 << 16);
+        assert_eq!(cs.concat(), data);
+        let after = cs.iter().position(|c| c.len() > 4999).expect("the long line's chunk") + 1;
+        assert!(cs[after..].iter().all(|c| c.len() <= 64 + short.len()), "{:?}", cs.iter().map(|c| c.len()).collect::<Vec<_>>());
     }
 
     #[test]

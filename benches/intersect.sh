@@ -3,10 +3,12 @@
 # time, peak memory, and whether the output is byte-identical. Two sets
 # (SETS, default "tree sorted"): `tree`, unsorted inputs, where both tools
 # hold B in memory; `sorted`, sorted inputs with bedtools -sorted against
-# mmbt --sorted (bedtools streams both files; mmbt reads both into memory),
-# plus mmbt's tree path on the same inputs (mmbt_tree; its hits come in
-# bin order, so its output is not compared). One LSF job, so every number
-# comes from the same node:
+# mmbt --sorted (both stream both files), plus mmbt's tree path on the same
+# inputs (mmbt_tree, unless TREE=0; its hits come in bin order, so its
+# output is not compared), with OLD=another mmbt binary, that one's
+# --sorted too (mmbt_old), and with ALT=VAR=VALUE, mmbt --sorted again
+# with that variable set (mmbt_alt). One LSF job, so every number comes
+# from the same node:
 #
 #   cp target/release/mmbt target/bench/mmbt-$(git rev-parse --short HEAD)
 #   cd /lustre/.../mmbt_jobs    # compute nodes cannot write under /software
@@ -39,6 +41,9 @@ HYPERFINE=${HYPERFINE:-/software/team301/user/mb39/.cargo/bin/hyperfine}
 T=${LSB_DJOB_NUMPROC:-6}
 RUNS=${RUNS:-3}
 SETS=${SETS:-tree sorted}
+TREE=${TREE:-1}
+OLD=${OLD:-}
+ALT=${ALT:-}
 NA=${NA:-1000000}
 NB=${NB:-10000000}
 export TMPDIR=/tmp
@@ -84,7 +89,9 @@ bench() {
   ref=$("$BT" intersect -a "$a" -b "$b" $bopts | tee >(wc -l > n.txt) | md5sum | cut -c1-32)
   nout=$(cat n.txt)
   local tools=("bedtools|1|$BT intersect -a $a -b $b $bopts" "mmbt|1|$MMBT $mcmd $a $b $mopts -j 1" "mmbt|$T|$MMBT $mcmd $a $b $mopts -j $T")
-  [ -n "$topts" ] && tools+=("mmbt_tree|1|$MMBT $mcmd $a $b $topts -j 1" "mmbt_tree|$T|$MMBT $mcmd $a $b $topts -j $T")
+  [ -n "$ALT" ] && [ -n "$topts" ] && tools+=("mmbt_alt|1|env $ALT $MMBT $mcmd $a $b $mopts -j 1" "mmbt_alt|$T|env $ALT $MMBT $mcmd $a $b $mopts -j $T")
+  [ -n "$OLD" ] && [ -n "$topts" ] && tools+=("mmbt_old|1|$OLD $mcmd $a $b $mopts -j 1" "mmbt_old|$T|$OLD $mcmd $a $b $mopts -j $T")
+  [ "$TREE" = 1 ] && [ -n "$topts" ] && tools+=("mmbt_tree|1|$MMBT $mcmd $a $b $topts -j 1" "mmbt_tree|$T|$MMBT $mcmd $a $b $topts -j $T")
   for t in "${tools[@]}"; do
     IFS='|' read -r tool th cmd <<< "$t"
     local same rss

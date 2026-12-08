@@ -50,8 +50,20 @@ pub enum StrandMode {
     Minus,
 }
 
-/// Options for [`merge`].
-#[derive(Clone, Debug, Default)]
+/// Options for [`merge`]: start from `MergeOpts::default()` (what
+/// `bedtools merge` does without options, on [`crate::default_threads`]
+/// threads) and set what differs.
+///
+/// ```
+/// use mmbt::{ColOps, MergeOpts};
+/// // bedtools merge -d 100 -c 5 -o mean
+/// let mut opts = MergeOpts::default();
+/// opts.distance = 100;
+/// opts.ops = Some(ColOps::parse("5", "mean", ",", 10)?);
+/// # Ok::<(), anyhow::Error>(())
+/// ```
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct MergeOpts {
     /// `-d`: the largest gap that still merges (negative: the overlap
     /// needed)
@@ -64,6 +76,12 @@ pub struct MergeOpts {
     pub header: bool,
     /// threads
     pub threads: usize,
+}
+
+impl Default for MergeOpts {
+    fn default() -> MergeOpts {
+        MergeOpts { distance: 0, strand: StrandMode::Any, ops: None, header: false, threads: crate::default_threads() }
+    }
 }
 
 /// The start bedtools merges with (one less for a zero-length record).

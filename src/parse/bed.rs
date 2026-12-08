@@ -419,8 +419,14 @@ impl PartParser<'_> {
 /// Parses `text[lo..hi]`, which starts at a line start and ends at a line
 /// end (or the end of the text).
 fn parse_part(text: &[u8], lo: usize, hi: usize, opts: BedOpts) -> Part {
+    parse_part_into(text, lo, hi, opts, Vec::with_capacity((hi - lo) / 24 + 1))
+}
+
+/// [`parse_part`] into `recs` (cleared first), to reuse its memory.
+fn parse_part_into(text: &[u8], lo: usize, hi: usize, opts: BedOpts, mut recs: Vec<Rec>) -> Part {
     let s = &text[lo..hi];
-    let recs = Vec::with_capacity(s.len() / 24 + 1);
+    recs.clear();
+    recs.reserve(s.len() / 24 + 1);
     let mut pp = PartParser {
         text,
         lo,
@@ -609,6 +615,42 @@ fn join_parts(text: &[u8], mut parts: Vec<Part>, chroms: &mut Chroms, rule: Head
         });
     }
     Ok(Parsed { recs: Recs::from_segs(segs), ncols: ncols.unwrap_or(0), header: leading_header(text, rule) })
+}
+
+/// A chunk of whole lines parsed on its own, as a file read as a stream is
+/// ([`crate::stream`]): records with ids in a shared table, and what is
+/// needed to join the chunk to the ones before it (as [`join_parts`]
+/// joins parts).
+pub(crate) struct ChunkParse {
+    /// records, offsets into the chunk
+    pub recs: Vec<Rec>,
+    /// lines in the chunk (up to and including an error's line)
+    pub lines: u64,
+    /// the first record's line (in the chunk) and column count
+    pub first: Option<(u64, usize)>,
+    /// whether a blank line follows the last record (or, with no records,
+    /// is anywhere in the chunk)
+    pub blank_end: bool,
+    /// the first error, with its line in the chunk
+    pub err: Option<ParseError>,
+}
+
+/// Parses a chunk of whole lines into `recs` (its memory reused), putting
+/// new chromosome names into `chroms`.
+pub(crate) fn parse_chunk(text: &[u8], opts: BedOpts, chroms: &std::sync::Mutex<Chroms>, recs: Vec<Rec>) -> ChunkParse {
+    let mut p = parse_part_into(text, 0, text.len(), opts, recs);
+    if !p.names.is_empty() {
+        let map: Vec<ChromId> = {
+            let mut c = chroms.lock().unwrap_or_else(|e| e.into_inner());
+            p.names.iter().map(|&(a, b)| c.intern(&text[a..b])).collect()
+        };
+        if map.iter().enumerate().any(|(i, c)| c.idx() != i) {
+            for r in p.recs.iter_mut() {
+                r.chrom = map[r.chrom.idx()];
+            }
+        }
+    }
+    ChunkParse { recs: p.recs, lines: p.lines, first: p.first, blank_end: p.blank_end, err: p.err }
 }
 
 /// A BED file read whole: its text and its records.

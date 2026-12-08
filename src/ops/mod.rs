@@ -48,11 +48,16 @@ pub enum BedType {
 impl BedType {
     /// The type of `bed` (`bedtools`' `FileRecordTypeChecker`).
     pub fn of(bed: &Bed) -> BedType {
-        let Some(r) = bed.recs.iter().next() else { return BedType::Bed3 };
-        let line = r.line(&bed.text);
+        BedType::of_line(bed.recs.iter().next().map(|r| r.line(&bed.text)), bed.ncols)
+    }
+
+    /// The type of a file whose first record is `first` (`None` if it has
+    /// none) and whose lines have `ncols` columns.
+    pub fn of_line(first: Option<&[u8]>, ncols: usize) -> BedType {
+        let Some(line) = first else { return BedType::Bed3 };
         let f = |c| field(line, c);
         let strand = |c| matches!(f(c), b"+" | b"-" | b"." | b"*");
-        match bed.ncols {
+        match ncols {
             3 => BedType::Bed3,
             4 if is_numeric(f(4)) => BedType::BedGraph,
             4 => BedType::Bed4,
@@ -110,20 +115,22 @@ pub fn check_bed12(bed: &Bed) -> anyhow::Result<()> {
         return Ok(());
     }
     for r in bed.recs.iter() {
-        let line = r.line(&bed.text);
-        for c in [7, 8, 10] {
-            let v = field(line, c);
-            if !crate::num::str2chrpos_reads(v) {
-                anyhow::bail!(
-                    "{}:{}: column {c} is {:?}, not a number, in a BED12 file (bedtools also refuses this)",
-                    bed.name,
-                    line_of(&bed.text, r.off()),
-                    String::from_utf8_lossy(v)
-                );
-            }
+        if let Some((c, v)) = bed12_fault(r.line(&bed.text)) {
+            anyhow::bail!("{}:{}: {}", bed.name, line_of(&bed.text, r.off()), bed12_message(c, v));
         }
     }
     Ok(())
+}
+
+/// The first of columns 7, 8 and 10 of a BED12 line that bedtools cannot
+/// read as a number, and its text.
+pub(crate) fn bed12_fault(line: &[u8]) -> Option<(usize, &[u8])> {
+    [7, 8, 10].into_iter().map(|c| (c, field(line, c))).find(|(_, v)| !crate::num::str2chrpos_reads(v))
+}
+
+/// What is wrong with a BED12 line, given [`bed12_fault`].
+pub(crate) fn bed12_message(c: usize, v: &[u8]) -> String {
+    format!("column {c} is {:?}, not a number, in a BED12 file (bedtools also refuses this)", String::from_utf8_lossy(v))
 }
 
 /// Appends a record's line with its start and end replaced by `s` and

@@ -156,10 +156,10 @@ The calling thread only writes finished buffers in batch order (`src/par.rs`, li
 does not depend on the path. That cannot work for `-sorted`: bedtools' sweep prints hits in B's
 order and misses some that its unsorted path finds, so `--sorted` has to run bedtools' own sweep,
 step for step, and the user asks for it, as with `-sorted`. That is what exists (2026-12-07,
-section "--sorted" below). It reads both files whole, as the tree path does, so it does not yet
-save memory; bedtools streams. Still planned: streaming both files through the sweep (a
-start-sorted cache, compacted when a long interval traps expired entries, as in bedder), and
-sweeping memory-mapped files in parallel by chromosome, split by binary search over the lines.
+section "--sorted" below). Both files are read as streams, so memory holds a window of each, as
+in bedtools. Still planned: sweeping memory-mapped files in parallel by chromosome, split by
+binary search over the lines (bedtools' answer depends on the order it reads the chromosomes in,
+so each chromosome would need the state bedtools has when it reaches it).
 
 **Hit order.** Each B record's bedtools bin key (level, bin) and record number are packed in the
 node's payload, so a hit is one `u64` and an A record's hits are put in bedtools' order by
@@ -394,10 +394,11 @@ while its records start before A's end.
   by comparing names when it has to guess. It stops when the two files order two chromosomes
   differently, or when names go down after it had assumed name order. At the very end, after its
   output, it fails if B has a chromosome A lacks. mmbt makes the same checks at the same points,
-  so it fails where bedtools fails (printing nothing where bedtools fails after its output).
+  so it fails where bedtools fails, and like bedtools it may have printed part of the output by
+  then.
 - **Sort checks:** each file must be sorted by chromosome, then written start (zero-length
   records included), and a chromosome may not come back. mmbt checks every record of both files
-  before the sweep.
+  as it reads them, also the parts bedtools never reads (B after A is used up, with `-g`).
 - **Blank lines:** bedtools' reader returns "no record" at an empty line, and the sweep takes that
   as the end of the file. In A it cuts the output there (exit 0); in B the later records are never
   compared; before the first record it leaves the file empty. mmbt gives the same output where this
@@ -416,16 +417,34 @@ while its records start before A's end.
   - with `-g`, bedtools stops reading when A is used up, so it never sees disorder or unknown
     chromosomes in the rest of B; mmbt checks them anyway.
 
-  For the first two, mmbt runs the emulation, then sweeps each chromosome bedtools may have got
-  wrong on its own (one both files have, where bedtools skipped some of it or B's records run
-  past a blank line), and compares what the output needs: whether there is a hit, how many, or
-  which ones in order. It refuses at the first A record that differs.
+  Reading as a stream, mmbt cannot always tell whether bedtools' answer is wrong for the first
+  two (that takes a chromosome's records in both files), so it refuses where the answer may be
+  wrong, at the first A record where it can tell:
+  - A starts a chromosome while B's cursor is on it but past its first record, or elsewhere
+    while B has records on it (bedtools passed them, or never reaches them), or B shows a
+    chromosome A has already gone through;
+  - an A record after a blank line would print: mmbt sweeps on past the blank line to see (and
+    refuses where that sweep itself cannot be sure);
+  - after a blank line in B, an A record reaches B's record after the blank line, or is on a
+    chromosome B has records on after it.
+
+  Files both sorted by name, or both in the order of a genome file given with `-g`, without
+  blank lines between records, are never refused for these. Another order shared by both files
+  is not enough without `-g`: where A reaches a chromosome B has not shown, bedtools guesses by
+  name and may pass B's records on it. (Until 2026-12-07 mmbt read both files whole, swept each
+  doubtful chromosome again on its own and refused only where the output differed; the streaming
+  sweep refuses some of those inputs whose output was right.)
 - **`-g` without `-sorted`:** bedtools only checks that the genome file has every chromosome
   (not the order, nor ends past a chromosome's length), and so does mmbt.
 - **Other divergences:** mmbt's genome file reader refuses duplicate names and one-field lines and
   accepts spaces as separators; both refuse a chromosome of length 0.
-- **Memory and threads:** both files are read whole (bedtools streams them), and the sweep runs
-  on one thread; the output is formatted and written on all threads.
+- **Memory and threads:** both files are read as streams (`stream.rs`): a reader thread per file
+  cuts 1 MiB chunks of whole lines, the pool threads parse them, and the sweep runs on a thread of
+  its own over the parsed chunks, in order. Each chunk of A goes back to the pool with its hits
+  to be printed, and the main thread writes the printed chunks in order. Memory holds a few chunks
+  of each file per thread, the chunks of B whose records are still in the sweep's cache (when a
+  long B record would hold more than a few chunks back, the lines of cached records are copied
+  out and the chunks freed), and the output in flight. With `-j 1` it all runs on one thread.
 
 ## Command line
 
@@ -584,6 +603,37 @@ the last row the tree is faster on six threads (1.2 against 1.8 s) because the s
 one thread over 14M A records. Memory is where bedtools wins: it streams both files and needs
 13-134 MB, while mmbt reads both into memory (1.0-1.4 GB). A streaming sweep would close that gap.
 
+### Streaming --sorted (2026-12-07)
+
+The same benchmark (`SETS=sorted TREE=0 OLD=target/bench/mmbt-ecf393d ALT=MMBT_CHUNK_BYTES=1048576`)
+in bq job 238548 (node-14-25, 6 cores, load average about 150), on the `stream` branch build
+(`target/bench/mmbt-stream2`, 256 KiB chunks), with the same build at 1 MiB chunks and the
+whole-file sweep of ecf393d in the same job. Mean of 3 runs after a warm-up; peak memory in MB.
+Every mmbt output, of all three builds, was byte-identical to bedtools `-sorted`. Results:
+`benches/results/intersect_sorted_stream.2026-12-07.tsv`.
+
+| task (bedtools flags, all with `-sorted`) | bedtools | mmbt 1 / 6 threads | 1 MiB chunks 1 / 6 | ecf393d 1 / 6 | memory: bedtools / mmbt 1 / 6 / ecf393d 1 |
+|---|---|---|---|---|---|
+| synth `intersect` () | 6.00 s | 1.09 / 0.43 s | 1.15 / 0.44 s | 1.66 / 0.99 s | 13 / 13 / 66 / 1,049 |
+| synth `join` (`-wa -wb`) | 9.31 s | 1.28 / 0.44 s | 1.38 / 0.61 s | 1.58 / 1.04 s | 13 / 24 / 95 / 1,049 |
+| synth `join --bp` (`-wo`) | 8.49 s | 1.35 / 0.46 s | 1.51 / 0.63 s | 1.62 / 1.23 s | 13 / 24 / 108 / 1,049 |
+| synth `join --keep-unmatched` (`-loj`) | 8.58 s | 1.28 / 0.44 s | 1.41 / 0.57 s | 1.57 / 1.06 s | 13 / 24 / 96 / 1,049 |
+| synth `join -f 0.5 -r` | 3.57 s | 0.80 / 0.29 s | 0.83 / 0.28 s | 1.40 / 0.82 s | 13 / 7 / 15 / 1,049 |
+| synth `filter` (`-u`) | 3.59 s | 0.75 / 0.30 s | 0.79 / 0.31 s | 1.42 / 0.84 s | 13 / 5 / 14 / 1,049 |
+| synth `filter --invert` (`-v`) | 3.46 s | 0.73 / 0.29 s | 0.75 / 0.28 s | 1.28 / 0.81 s | 13 / 5 / 12 / 1,049 |
+| synth `count` (`-c`) | 3.76 s | 0.73 / 0.27 s | 0.73 / 0.27 s | 1.32 / 0.96 s | 13 / 5 / 14 / 1,049 |
+| `count` A win, B dust (`-c -g`) | 3.63 s | 0.94 / 0.42 s | 1.03 / 0.36 s | 1.74 / 1.22 s | 22 / 8 / 16 / 1,376 |
+| `join` A dust, B win (`-wa -wb -g`) | 12.6 s | 1.47 / 0.80 s | 1.76 / 0.92 s | 1.99 / 1.24 s | 134 / 9 / 24 / 1,054 |
+
+Streaming made `--sorted` faster as well as small: 1.2-1.9x faster than the whole-file sweep on
+one thread and 1.5-3.5x on six, where printing chunks of A on the pool while the sweep runs keeps
+all threads busy. Against bedtools `-sorted` mmbt is now 3.9-8.5x faster on one thread and 8.7-21x
+on six. On one thread it needs 5-24 MB against bedtools' 13-134 MB: less in six rows, the same in
+one, and 24 against 13 MB in the three synth `join` rows, which print every pair (about 8x the
+input). On six threads it needs 12-108 MB, mostly output waiting to be written. 1 MiB chunks were
+no faster than 256 KiB in any row on one thread (slower in nine of ten) and used 1.5-3.5x the
+memory.
+
 ## Testing
 
 What exists (`cargo test`, 51 unit tests plus doctests; `examples/fuzz_parse.rs`):
@@ -628,7 +678,8 @@ stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOL
   for `--sorted`: B-order hits, the sweep's missed hits, the order errors, `-g`), and tests for
   inputs mmbt accepts where bedtools refuses.
 - **Refusals** (`refused_where_bedtools_is_wrong`): eleven cases where bedtools exits 0 with a wrong
-  answer and mmbt must refuse with a given message. In the random cases, a case lists the refusals
+  answer and mmbt must refuse with a given message, and two where bedtools happens to be right but
+  the streaming sweep cannot tell, so it refuses too. In the random cases, a case lists the refusals
   its input allows (for example "a blank line before this record" only when a file has one); mmbt
   failing with one of those messages where bedtools succeeds counts as refused, anything else as a
   difference. `MMBT_STRICT=1` counts every refusal as a difference.
@@ -658,6 +709,19 @@ stdout, or both fail. They skip when bedtools 2.31.1 is not found (`MMBT_BEDTOOL
   0 differences (116,128 with output, 42,394 empty on both sides, 31,256 failed on both, 10,222
   refused as allowed), and 8 × 25,000 new intersect cases, 0 differences (140,812 with output,
   46,612 empty on both sides, 12,576 failed on both).
+- The streaming `--sorted` (branch `stream`): each `--sorted` fixed and refusal case also runs with
+  `MMBT_CHUNK_BYTES=1` (a chunk per line) on 1 and 3 threads, and each random sweep case runs on
+  1, 2 or 4 threads (`-j`), three in four of them in chunks of 1-2,000 bytes. First round
+  (2026-12-07, jobs 238214-238216): 400,000 sweep cases on the release build and 160,000 on the
+  fuzz profile (overflow checks), 7 differences, all refusals of files where a swap of two records
+  on different chromosomes had made the two files' orders differ (bedtools passed B's records
+  unseen and was right only because they overlapped nothing); the generator now allows that
+  refusal there. 400,000 intersect cases: 0 differences (281,763 with output, 92,991 empty on
+  both sides, 25,246 failed on both). Second round on the final build (256 KiB chunks; jobs 239197
+  and 239198): 400,000 sweep cases, 0 differences (228,202 with output, 81,286 empty on both sides,
+  62,543 failed on both, 27,969 refused as allowed), and 120,000 on the fuzz profile, 0
+  differences (68,425 with output, 8,275 refused). The refusal rate went from 5.1% of sweep cases
+  (whole-file build) to 7.0%: the conservative order and blank-line refusals.
 
 Still to come, as the brief says, with the `testing` skill:
 - Differential tests for the commands still to be built, and on real inputs.

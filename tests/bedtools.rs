@@ -51,6 +51,29 @@ fn run(name: &str, seed: u64, make: fn(&mut Rng) -> Case, min_output: usize) {
     assert!(output * 100 >= n as usize * min_output, "only {output} of {n} {name} cases compared output");
 }
 
+/// The cases, and each `--sorted` case again read as a stream of one-byte
+/// chunks (a line each) on one thread and on three.
+fn with_streams(cases: impl IntoIterator<Item = Case>) -> Vec<Case> {
+    let mut all = Vec::new();
+    for c in cases {
+        if c.mmbt.iter().any(|a| a == "--sorted") {
+            for j in ["1", "3"] {
+                let mut v = Case {
+                    files: c.files.clone(),
+                    mmbt: c.mmbt.clone(),
+                    bedtools: c.bedtools.clone(),
+                    refusals: c.refusals.clone(),
+                    env: vec![("MMBT_CHUNK_BYTES", "1".to_string())],
+                };
+                v.mmbt.extend(["-j".to_string(), j.to_string()]);
+                all.push(v);
+            }
+        }
+        all.push(c);
+    }
+    all
+}
+
 #[test]
 fn merge_matches_bedtools() {
     run("merge", 1_000_000, merge_case, 70);
@@ -96,13 +119,14 @@ fn fixed_cases_match_bedtools() {
             m.push(mx.into());
             b.push(bx.into());
         }
-        Case { files: vec![("in.bed".into(), text.as_bytes().to_vec())], mmbt: m, bedtools: b, refusals: Vec::new() }
+        Case { files: vec![("in.bed".into(), text.as_bytes().to_vec())], mmbt: m, bedtools: b, refusals: Vec::new(), env: Vec::new() }
     };
     let sort = |text: &str| Case {
         files: vec![("in.bed".into(), text.as_bytes().to_vec())],
         mmbt: s(&["sort", "in.bed"]),
         bedtools: s(&["sort", "-i", "in.bed"]),
         refusals: Vec::new(),
+        env: Vec::new(),
     };
     // A against B in one output mode (an index into INTERSECT_MODES),
     // with more options for both
@@ -122,7 +146,7 @@ fn fixed_cases_match_bedtools() {
             m.push(mx.into());
             bt.push(bx.into());
         }
-        Case { files: vec![("a.bed".into(), a.as_bytes().to_vec()), ("b.bed".into(), b.as_bytes().to_vec())], mmbt: m, bedtools: bt, refusals: Vec::new() }
+        Case { files: vec![("a.bed".into(), a.as_bytes().to_vec()), ("b.bed".into(), b.as_bytes().to_vec())], mmbt: m, bedtools: bt, refusals: Vec::new(), env: Vec::new() }
     };
     let mut cases = vec![
         // zero-length records widen by a base each side
@@ -246,6 +270,7 @@ fn fixed_cases_match_bedtools() {
     cases.push(with_g(ix("chr2\t0\t10\nchr10\t0\t10\n", "chr2\t5\t6\nchr10\t5\t6\n", 2, &["-sorted", "-g", "g.txt"]), g));
     cases.push(with_g(ix("chr10\t0\t10\nchr2\t0\t10\n", "chr2\t5\t6\n", 2, &["-sorted", "-g", "g.txt"]), g));
     cases.push(with_g(ix("chr2\t0\t10\nchrX\t0\t10\n", "chr2\t5\t6\n", 0, &["-sorted", "-g", "g.txt"]), g));
+    let cases = with_streams(cases);
     let mut fails = Vec::new();
     for (i, c) in cases.iter().enumerate() {
         if let Err(e) = check(c, mmbt, &bt, &dir) {
@@ -313,7 +338,7 @@ fn refused_where_bedtools_is_wrong() {
         }
         m.extend(s(extra));
         bt.extend(s(extra));
-        Case { files, mmbt: m, bedtools: bt, refusals: vec![refusal] }
+        Case { files, mmbt: m, bedtools: bt, refusals: vec![refusal], env: Vec::new() }
     };
     let blank_a = "a blank line before this record";
     let order = "never compares the records";
@@ -325,12 +350,19 @@ fn refused_where_bedtools_is_wrong() {
         sx("chr2\t0\t10\nchr1\t0\t10\n", "chr1\t5\t6\n", "", 8, &[], order),
         sx("chr2\t0\t10\nchr1\t0\t10\n", "chr1\t5\t6\n", "", 9, &[], order),
         sx("chr2\t0\t10\nchr1\t0\t10\n", "chr1\t5\t6\n", "", 5, &[], order),
+        // where bedtools may be wrong, refused even when it happens to be
+        // right (reading as a stream, mmbt cannot tell): bedtools passes
+        // B's chr1 by name before A reaches it; nothing there overlaps
+        sx("chr2\t0\t10\nchr1\t0\t10\n", "chr1\t50\t60\n", "", 8, &[], order),
         // a blank line ends A (or B) for the sweep
         sx("#h\n\nc\t0\t6\nc\t20\t25\n", bb, "", 8, &[], blank_a),
         sx("\nc\t0\t6\nc\t9\t15\n", bb, "", 0, &[], blank_a),
         sx("c\t0\t6\n\n\nc\t9\t15\nc\t29\t31\n", bb, "", 9, &[], blank_a),
         sx("c\t0\t6\nc\t9\t15\nc\t29\t31\n", "#h\n\nc\t0\t6\nc\t9\t15\n", "", 0, &[], blank_a),
         sx("c\t0\t6\nc\t9\t15\nc\t29\t31\n", "c\t1\t5\n\nc\t10\t20\n", "", 8, &[], blank_a),
+        // and refused on a chromosome B has records on after its blank
+        // line, though here they overlap nothing
+        sx("c\t0\t6\nd\t0\t5\n", "c\t1\t5\n\nc\t50\t60\nd\t100\t200\n", "", 8, &[], blank_a),
         // with a genome file bedtools stops once A is used up, and never
         // sees that the rest of B is out of order
         sx("chr2\t0\t10\n", "chr2\t5\t6\nchr10\t5\t6\nchr10\t1\t2\n", g, 0, &[], "not sorted"),
@@ -339,6 +371,7 @@ fn refused_where_bedtools_is_wrong() {
         // freed and another printed in its place
         sx("c\t10\t20\n", "c\t0\t10\tl\nc\t15\t16\tin\n", "", 2, &["-f", "0.5", "-e"], "frees such a record"),
     ];
+    let cases = with_streams(cases);
     let mut fails = Vec::new();
     for (i, c) in cases.iter().enumerate() {
         match check(c, mmbt, &bt, &dir) {

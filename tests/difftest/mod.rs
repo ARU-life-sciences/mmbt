@@ -64,6 +64,8 @@ pub struct Case {
     /// generator made such an input (DESIGN.md lists them). `MMBT_STRICT=1`
     /// counts them as differences.
     pub refusals: Vec<&'static str>,
+    /// environment for mmbt (`MMBT_CHUNK_BYTES`)
+    pub env: Vec<(&'static str, String)>,
 }
 
 /// What a run gave.
@@ -73,8 +75,8 @@ pub struct Outcome {
     pub stdout: Vec<u8>,
 }
 
-fn run(bin: &Path, args: &[String], dir: &Path) -> (Outcome, String) {
-    let o = Command::new(bin).args(args).current_dir(dir).output().expect("run");
+fn run(bin: &Path, args: &[String], dir: &Path, env: &[(&str, String)]) -> (Outcome, String) {
+    let o = Command::new(bin).args(args).current_dir(dir).envs(env.iter().map(|(k, v)| (k, v))).output().expect("run");
     (Outcome { ok: o.status.success(), stdout: o.stdout }, String::from_utf8_lossy(&o.stderr).into_owned())
 }
 
@@ -97,11 +99,11 @@ pub fn check(case: &Case, mmbt: &Path, bedtools: &Path, dir: &Path) -> Result<Ag
     for (name, data) in &case.files {
         std::fs::write(dir.join(name), data).expect("write");
     }
-    let (want, werr) = run(bedtools, &case.bedtools, dir);
-    let (got, gerr) = run(mmbt, &case.mmbt, dir);
-    // when bedtools fails, mmbt must fail too; its stdout then is not
-    // compared (bedtools may have flushed part of its output, mmbt
-    // checks everything before writing)
+    let (want, werr) = run(bedtools, &case.bedtools, dir, &[]);
+    let (got, gerr) = run(mmbt, &case.mmbt, dir, &case.env);
+    // when bedtools fails, mmbt must fail too; their stdout is then not
+    // compared (each may have written part of its output: mmbt without
+    // --sorted checks everything first, with --sorted it streams)
     if !want.ok && !got.ok {
         if std::env::var_os("MMBT_SHOW_FAILED").is_some() {
             eprintln!("both failed: bedtools: {}", werr.lines().find(|l| !l.trim().is_empty() && !l.contains("WARNING")).unwrap_or(""));
@@ -226,9 +228,20 @@ fn bed(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) 
     (t, n)
 }
 
-/// [`bed`], and whether it swapped two records of a sorted file.
-fn bed_swapped(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) -> (Vec<u8>, usize, bool) {
-    let mut swapped = false;
+/// How two records were swapped in a sorted file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Swap {
+    None,
+    /// on one chromosome
+    Within,
+    /// on two: the file's chromosome order may then differ from the other
+    /// file's
+    Across,
+}
+
+/// [`bed`], and whether (and how) it swapped two records of a sorted file.
+fn bed_swapped(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines: bool) -> (Vec<u8>, usize, Swap) {
+    let mut swapped = Swap::None;
     let numeric_scores = !r.chance(6);
     // a numeric blockCount (column 10) makes a 12-column file BED12 to
     // bedtools, which then wants it numeric on every line
@@ -261,7 +274,11 @@ fn bed_swapped(r: &mut Rng, s: &Shape, sorted: bool, odd_numbers: bool, ws_lines
             let i = r.below(recs.len() as u64 - 1) as usize;
             let j = if r.chance(2) { i + 1 } else { r.below(recs.len() as u64) as usize };
             recs.swap(i, j);
-            swapped = i != j;
+            swapped = match (i == j, recs[i].0 == recs[j].0) {
+                (true, _) => Swap::None,
+                (false, true) => Swap::Within,
+                (false, false) => Swap::Across,
+            };
         }
     }
     let eol: &[u8] = if s.crlf { b"\r\n" } else { b"\n" };
@@ -356,7 +373,7 @@ pub fn merge_case(r: &mut Rng) -> Case {
             b.extend(["-prec".into(), p]);
         }
     }
-    Case { files: vec![("in.bed".into(), text)], mmbt: m, bedtools: b, refusals: Vec::new() }
+    Case { files: vec![("in.bed".into(), text)], mmbt: m, bedtools: b, refusals: Vec::new(), env: Vec::new() }
 }
 
 /// A random `sort` case.
@@ -386,7 +403,7 @@ pub fn sort_case(r: &mut Rng) -> Case {
         m.push("--header".into());
         b.push("-header".into());
     }
-    Case { files, mmbt: m, bedtools: b, refusals: Vec::new() }
+    Case { files, mmbt: m, bedtools: b, refusals: Vec::new(), env: Vec::new() }
 }
 
 /// An output mode and options for `intersect` and the like, run on
@@ -502,7 +519,7 @@ pub fn intersect_case(r: &mut Rng) -> Case {
     } else {
         overlap_args(r, &[])
     };
-    Case { files, mmbt: m, bedtools: b, refusals: Vec::new() }
+    Case { files, mmbt: m, bedtools: b, refusals: Vec::new(), env: Vec::new() }
 }
 
 /// A genome file listing `chroms` in that order, as `name<TAB>length` or
@@ -595,7 +612,9 @@ pub fn sweep_case(r: &mut Rng) -> Case {
     if has_blank_line(&ta) || has_blank_line(&tb) {
         refusals.push("a blank line before this record");
     }
-    if (5..8).contains(&kind) {
+    // two orders, or a swap across chromosomes that makes one: bedtools
+    // may then pass records unseen, and mmbt refuses where it may have
+    if (5..8).contains(&kind) || swap_a == Swap::Across || swap_b == Swap::Across {
         refusals.push("never compares the records");
     }
     // -e with -f alone lets records that only touch count, and bedtools'
@@ -607,7 +626,7 @@ pub fn sweep_case(r: &mut Rng) -> Case {
         files.push(("g.txt".into(), t));
         // bedtools with -g stops reading a file once the other is used up,
         // and so may not see what mmbt refuses
-        if swap_a || swap_b {
+        if swap_a != Swap::None || swap_b != Swap::None {
             refusals.push("not sorted");
         }
         if missing {
@@ -617,5 +636,13 @@ pub fn sweep_case(r: &mut Rng) -> Case {
     } else {
         overlap_args(r, &[(&["--sorted"], &["-sorted"])])
     };
-    Case { files, mmbt: m, bedtools: b, refusals }
+    let (mut m, b) = (m, b);
+    // the streaming path: on this thread or on several, in chunks of
+    // anything from one line to all of it
+    m.extend(["-j".to_string(), r.pick(&["1", "2", "4"]).to_string()]);
+    let env = match r.below(4) {
+        0 => Vec::new(),
+        _ => vec![("MMBT_CHUNK_BYTES", r.pick(&["1", "13", "64", "300", "2000"]).to_string())],
+    };
+    Case { files, mmbt: m, bedtools: b, refusals, env }
 }

@@ -146,6 +146,15 @@ impl Rec {
         self.end - self.start
     }
 
+    /// The same record with its line at offset `off` of another text (a
+    /// copy of the line).
+    #[inline(always)]
+    pub fn with_off(mut self, off: u64) -> Rec {
+        debug_assert!(off <= OFF_MASK);
+        self.pos = (self.pos & !OFF_MASK) | off;
+        self
+    }
+
     /// The same record on another chromosome id (for remapping ids
     /// between tables).
     #[inline(always)]
@@ -236,6 +245,8 @@ mod tests {
         assert!(!r.after_blank());
         let r = r.with_after_blank();
         assert!(r.after_blank() && r.strand() == Strand::Plus && r.off() == 0 && !r.renumber());
+        let r = r.with_off(12345);
+        assert!(r.after_blank() && r.strand() == Strand::Plus && r.off() == 12345 && r.len == 3);
         let z = Rec::new(ChromId(0), 0, 0, 0, 1, Strand::Unknown, false);
         assert_eq!((z.wstart(), z.wend(), r.wstart(), r.wend()), (-1, 1, 1, 9));
     }

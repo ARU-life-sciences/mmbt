@@ -1,6 +1,7 @@
 //! bedtools' `-sorted` path (`NewChromSweep`, 2.31.1), ported step for
 //! step: what it compares, in what order, and when it gives up. Read in
-//! its source and probed on 2026-12-07.
+//! its source and probed on 2026-12-07. Both files are read as streams
+//! (`stream.rs`): memory holds a window of each, not the files.
 //!
 //! - B is read once, in step with A. A B record waits as the "current"
 //!   record until A reaches it; records A may still reach sit in a cache,
@@ -17,17 +18,31 @@
 //!   bedtools learns each file's order as it reads, compares names when
 //!   it has to guess, and stops when the files disagree or a guess turns
 //!   out wrong: some of these checks run only at the end, after its
-//!   output. [`sweep`] makes the same calls in the same order, so mmbt
-//!   fails where bedtools does.
+//!   output. `sweep` makes the same calls in the same order, so mmbt
+//!   fails where bedtools does (also after printing, as bedtools does).
 //! - bedtools' reader returns "no record" at an empty line (or a line of
 //!   whitespace), and the sweep takes that as the end of the file: A's
 //!   output stops there, B's later records are never compared. The rest
 //!   is still read for the order checks.
-//! - Where bedtools does not fail but its answer is wrong, because the
-//!   order fooled it into skipping a chromosome both files have or a blank
-//!   line ended a file, mmbt refuses: it compares each chromosome that
-//!   bedtools may have got wrong with a sweep of that chromosome alone,
-//!   and stops at the first A record whose output would differ.
+//! - Where bedtools does not fail but its answer may be wrong, mmbt
+//!   refuses, as soon as it knows (so possibly after some output). Reading
+//!   as a stream, it cannot always tell whether the answer is wrong (that
+//!   takes a chromosome's records in both files), so it refuses where it
+//!   may be:
+//!   - the order made bedtools pass B's records on a chromosome before A
+//!     reached it, or leave A's records on a chromosome without meeting
+//!     B's (when B's turn up later, mmbt refuses then);
+//!   - a record comes after a blank line in A and would print (mmbt sweeps
+//!     on past the blank line to see, and refuses where its own sweep
+//!     cannot be sure);
+//!   - after a blank line in B, an A record reaches B's record after the
+//!     blank line, or is on a chromosome B has records on after it.
+//!
+//!   Files both sorted by name, or both in the order of a genome file
+//!   given with `-g`, without blank lines between records, are never
+//!   refused for these. (Another order shared by both is not enough
+//!   without `-g`: bedtools guesses by name where A reaches a chromosome
+//!   B has not shown, and may pass B's records on it.)
 //! - With `-e` and `-f` alone a B record that only touches A's start is a
 //!   hit, and `masterScan` frees it at once (A has passed it) while it is
 //!   still in the hit list; the next B record read takes its memory and is
@@ -35,143 +50,71 @@
 //!   the output shows B.
 
 use crate::chrom::{ChromId, Chroms};
-use crate::ops::line_of;
-use crate::rec::{Rec, Recs};
-use anyhow::{Result, bail};
+use crate::pipe::lock;
+use crate::rec::Rec;
+use crate::stream::{BedStream, Chunk, chunk_size};
+use anyhow::{Result, anyhow, bail};
 use std::collections::VecDeque;
+use std::sync::Mutex;
 
-/// The hits a sweep found.
-pub(crate) struct Swept {
-    /// hits per A record (0 for records bedtools never looks at)
-    pub counts: Vec<u32>,
-    /// the hits (B record numbers), A record after A record, each in
-    /// bedtools' order; empty unless asked for
-    pub keys: Vec<u32>,
-    /// A records from here on are never read (a blank line before this
-    /// one ends A for bedtools): they print nothing
-    pub end: usize,
-}
+const NONE: u32 = u32::MAX;
+const NO: u64 = u64::MAX;
+/// The chunk number of a cached record whose line was moved to the arena.
+const ARENA: u64 = u64::MAX - 1;
+/// Chunks of B kept behind the cursor for the lines of a few cached
+/// records, at most, before those lines are moved out.
+const KEEP_BEHIND: usize = 4;
 
-/// What of the hits the output needs, which is also what must agree for
-/// a result to be right.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Need {
-    /// whether there is one (`-u`, `-v`)
-    Any,
-    /// how many (`-c`)
+/// What the output needs of each hit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Keep {
+    /// how many there are
     Count,
-    /// which, in order
-    Keys,
+    /// B's coordinates
+    Coords,
+    /// B's coordinates and line
+    Text,
 }
 
-/// The inputs of a sweep.
-pub(crate) struct SweepIn<'a, T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool> {
-    /// A, sorted (checked)
-    pub a: &'a Recs,
-    /// B, sorted (checked)
-    pub b: &'a [Rec],
-    /// A's and B's names and texts, for messages
-    pub names: [&'a str; 2],
-    pub texts: [&'a [u8]; 2],
-    /// the chromosomes; with a genome file, ids are in its order
-    pub chroms: &'a Chroms,
+/// How to sweep.
+pub(crate) struct SweepOpts<T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool> {
     /// whether a genome file gave the order
     pub genome: bool,
-    /// each chromosome's records in A and in B (`lo..hi`, empty if none)
-    pub runs: [&'a [(u32, u32)]; 2],
     /// whether every A record needs an answer (`-v`, `-c`, `-wo`, `-wao`,
     /// `-loj`); otherwise bedtools stops when B runs out
     pub run_to_query_end: bool,
-    /// what the output needs
-    pub need: Need,
-    /// whether an A record with this many hits prints anything
-    pub prints: P,
+    /// what the output needs of each hit
+    pub keep: Keep,
     /// whether the output shows the B records of hits (their text or
     /// coordinates)
     pub shows_b: bool,
+    /// whether an A record with this many hits prints anything
+    pub prints: P,
     /// bedtools' `sameChromIntersects`, for records on one chromosome
     pub test: T,
 }
 
-/// B as bedtools walks it: the current record and the cache.
-struct Cursor<'a> {
-    b: &'a [Rec],
-    cur: usize,
-    cache: VecDeque<u32>,
-    kept: Vec<u32>,
+/// A chunk of A and its hits, to print.
+pub(crate) struct Package {
+    /// its number, from 0
+    pub seq: u64,
+    pub a: Chunk,
+    /// hits per record
+    pub counts: Vec<u32>,
+    /// the hits, record after record, each record's in bedtools' order
+    /// (empty with [`Keep::Count`]): B records, with [`Keep::Text`] their
+    /// lines at their offsets in `btext`
+    pub hits: Vec<Rec>,
+    pub btext: Vec<u8>,
+    /// records from here on print nothing (bedtools stopped before them)
+    pub end: usize,
 }
-
-impl<'a> Cursor<'a> {
-    fn new(b: &'a [Rec], cur: usize) -> Cursor<'a> {
-        Cursor { b, cur, cache: VecDeque::new(), kept: Vec::new() }
-    }
-
-    /// Whether B is used up: no current record, nothing cached.
-    #[inline]
-    fn done(&self) -> bool {
-        self.cur == self.b.len() && self.cache.is_empty()
-    }
-
-    /// `scanCache`: hits among the cached records, in cache order.
-    #[inline]
-    fn scan(&mut self, q: &Rec, test: &impl Fn(&Rec, &Rec) -> bool, hit: &mut impl FnMut(u32)) {
-        let (qs, qe) = (q.wstart(), q.wend());
-        self.kept.clear();
-        while let Some(&c) = self.cache.front() {
-            let r = &self.b[c as usize];
-            // a record on another chromosome, or one A has passed, goes
-            if r.chrom == q.chrom && qs < r.wend() {
-                if test(q, r) {
-                    hit(c);
-                } else if r.wstart() >= qe {
-                    break;
-                }
-                self.kept.push(c);
-            }
-            self.cache.pop_front();
-        }
-        for &c in self.kept.iter().rev() {
-            self.cache.push_front(c);
-        }
-    }
-
-    /// The rest of `masterScan`: reads on from the current record while
-    /// it is on A's chromosome and starts before A's end. Returns the
-    /// first hit that A has already passed (one that only touches A's
-    /// start, with `-e`): bedtools frees such a record at once, and prints
-    /// whatever record it reads next into the same memory.
-    #[inline]
-    fn advance(&mut self, q: &Rec, test: &impl Fn(&Rec, &Rec) -> bool, hit: &mut impl FnMut(u32)) -> Option<usize> {
-        let (qs, qe) = (q.wstart(), q.wend());
-        let mut freed = None;
-        while let Some(r) = self.b.get(self.cur) {
-            if r.chrom != q.chrom || r.wstart() >= qe {
-                break;
-            }
-            let h = test(q, r);
-            if h {
-                hit(self.cur as u32);
-            }
-            if qs < r.wend() {
-                self.cache.push_back(self.cur as u32);
-            } else if h && freed.is_none() {
-                freed = Some(self.cur);
-            }
-            self.cur += 1;
-        }
-        freed
-    }
-}
-
-const NONE: u32 = u32::MAX;
 
 /// What bedtools knows of the chromosome order (`testChromOrder` and
 /// `queryChromAfterDbRec` with their state). File 0 is A, 1 is B.
-struct Order<'a> {
+#[derive(Clone, Default)]
+struct Order {
     genome: bool,
-    lex: Vec<u32>,
-    chroms: &'a Chroms,
-    names: [&'a str; 2],
     /// per file, each chromosome's place in the order it was seen
     seen: [Vec<u32>; 2],
     n: [u32; 2],
@@ -180,13 +123,18 @@ struct Order<'a> {
     lexico_assumed: bool,
 }
 
-impl Order<'_> {
-    fn name(&self, c: ChromId) -> String {
-        String::from_utf8_lossy(self.chroms.name(c)).into_owned()
+impl Order {
+    fn grow(&mut self, n: usize) {
+        for s in &mut self.seen {
+            if s.len() < n {
+                s.resize(n, NONE);
+            }
+        }
     }
 
-    /// `testChromOrder` for a record of file `f` on chromosome `c`.
-    fn test(&mut self, f: usize, c: ChromId) -> Result<()> {
+    /// `testChromOrder` for a record of file `f` on chromosome `c`
+    /// (`names` in byte order is bedtools' `std::map` order).
+    fn test(&mut self, f: usize, c: ChromId, names: &[Box<[u8]>], files: [&str; 2]) -> Result<()> {
         if self.genome {
             return Ok(());
         }
@@ -203,23 +151,24 @@ impl Order<'_> {
             Some(p) => p,
         };
         self.prev[f] = Some(c);
+        let name = |c: ChromId| String::from_utf8_lossy(&names[c.idx()]).into_owned();
         let o = &self.seen[1 - f];
         if o[c.idx()] != NONE && o[p.idx()] != NONE && o[c.idx()] < o[p.idx()] {
             bail!(
                 "{}: chromosome {} comes after {} here but before it in {}; the two files must order chromosomes the same way (bedtools -sorted also stops here)",
-                self.names[f],
-                self.name(c),
-                self.name(p),
-                self.names[1 - f]
+                files[f],
+                name(c),
+                name(p),
+                files[1 - f]
             );
         }
-        if !self.lexico_disproven && self.lex[c.idx()] < self.lex[p.idx()] {
+        if !self.lexico_disproven && names[c.idx()] < names[p.idx()] {
             if self.lexico_assumed {
                 bail!(
                     "{}: chromosome {} comes after {}, out of name order, where bedtools -sorted had taken the files to be in name order (it also stops here); give their order with --genome",
-                    self.names[f],
-                    self.name(c),
-                    self.name(p)
+                    files[f],
+                    name(c),
+                    name(p)
                 );
             }
             self.lexico_disproven = true;
@@ -229,12 +178,11 @@ impl Order<'_> {
 
     /// `queryChromAfterDbRec`: whether A's chromosome `q` comes after B's
     /// `d`, so that B should skip ahead.
-    fn after(&mut self, q: ChromId, d: ChromId) -> bool {
+    fn after(&mut self, q: ChromId, d: ChromId, names: &[Box<[u8]>]) -> bool {
         if self.genome {
             return q.0 > d.0;
         }
         let qo = self.seen[0][q.idx()];
-        debug_assert_ne!(qo, NONE);
         match self.seen[0][d.idx()] {
             NONE => {
                 // A has not shown `d` yet: guess by name, unless names have
@@ -242,7 +190,7 @@ impl Order<'_> {
                 if self.lexico_disproven {
                     return false;
                 }
-                let g = self.lex[q.idx()] > self.lex[d.idx()];
+                let g = names[q.idx()] > names[d.idx()];
                 if g {
                     self.lexico_assumed = true;
                 }
@@ -253,268 +201,705 @@ impl Order<'_> {
     }
 }
 
-/// Runs bedtools' sweep over A and B (both checked to be sorted) and
-/// returns the hits, or fails where bedtools fails, or where bedtools
-/// would print a wrong result (see the module notes).
-pub(crate) fn sweep<T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool>(inp: &SweepIn<'_, T, P>) -> Result<Swept> {
-    let (a, b, test) = (inp.a, inp.b, &inp.test);
-    let (na, nb) = (a.len(), b.len());
-    // a blank line ends a file for the sweep
-    let ta = a.iter().position(Rec::after_blank).unwrap_or(na);
-    let tb = b.iter().position(Rec::after_blank).unwrap_or(nb);
-    let keep = inp.need == Need::Keys;
-    let mut counts = vec![0u32; na];
-    let mut keys: Vec<u32> = Vec::new();
-    let nchroms = inp.chroms.len();
-    let mut ord = Order {
-        genome: inp.genome,
-        lex: if inp.genome { Vec::new() } else { inp.chroms.lex_ranks() },
-        chroms: inp.chroms,
-        names: inp.names,
-        seen: [vec![NONE; nchroms], vec![NONE; nchroms]],
-        n: [0, 0],
-        prev: [None, None],
-        lexico_disproven: false,
-        lexico_assumed: false,
-    };
-    // whether each chromosome's A records met its B records from the
-    // first one on, as a sweep of that chromosome alone would
-    let mut clean = vec![false; nchroms];
-    let b_first = |c: ChromId| {
-        let (lo, hi) = inp.runs[1][c.idx()];
-        (lo < hi).then_some(lo as usize)
-    };
+/// A cached B record.
+#[derive(Clone, Copy)]
+struct Entry {
+    /// the record; its line is at its offset in the text of chunk number
+    /// `chunk`, or of the arena
+    r: Rec,
+    chunk: u64,
+    /// the package (number + 1) its line was last copied to, and where
+    pk: u64,
+    poff: u64,
+}
 
-    let mut cur = Cursor::new(&b[..tb], 0);
-    if let Some(r) = cur.b.first() {
-        ord.test(1, r.chrom)?;
+/// A chunk of B the cursor has reached, and its number.
+struct BChunk {
+    seq: u64,
+    c: Chunk,
+}
+
+/// Where the sweep is in A.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Phase {
+    /// bedtools' sweep
+    Main,
+    /// bedtools stopped (B used up): A is read only for the checks
+    Stopped,
+    /// bedtools stopped at a blank line in A: mmbt sweeps on to see whether
+    /// the records after it would print
+    Shadow,
+}
+
+struct Sweep<'x, 'a, T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool> {
+    o: &'x SweepOpts<T, P>,
+    files: [&'x str; 2],
+    chroms: &'x Mutex<Chroms>,
+    b: &'x mut BedStream<'a>,
+    /// chromosome names, as far as they are known
+    names: Vec<Box<[u8]>>,
+    ord: Order,
+    /// the shadow sweep's order (a copy of `ord` where bedtools stopped)
+    sord: Order,
+
+    // B as the cursor walks it
+    /// the chunk the cursor is in
+    cur: BChunk,
+    pos: usize,
+    /// the cursor's record number in B
+    idx: u64,
+    /// chunks behind the cursor that cached records' lines are in
+    kept: VecDeque<BChunk>,
+    nseq: u64,
+    b_eof: bool,
+    /// the cache: `cache[head..]`, in bedtools' order
+    cache: Vec<Entry>,
+    head: usize,
+    /// lines of cached records moved out of their chunks
+    arena: Vec<u8>,
+
+    // what is known of B
+    /// each chromosome's first record
+    first_of: Vec<u64>,
+    /// where B's chromosome changes (record number, chromosome)
+    trans: Vec<(u64, ChromId)>,
+    /// chromosomes A has gone through without meeting B's records, which B
+    /// must not have: 1 (bedtools' sweep) or 2 (the shadow sweep)
+    pending: Vec<u8>,
+    /// the first record after a blank line: its number, line and record
+    tb: u64,
+    tb_line: u64,
+    tb_rec: Option<Rec>,
+    /// the cursor has reached `tb` (and all of B has been read)
+    trunc: bool,
+    /// chromosomes with records after `tb`
+    post: Vec<bool>,
+
+    // A
+    phase: Phase,
+    prev_q: Option<ChromId>,
+    /// the cursor where bedtools' sweep ended
+    main_cur: u64,
+    /// the line of the first A record after a blank line
+    ta_line: u64,
+}
+
+impl<T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool> Sweep<'_, '_, T, P> {
+    /// Makes room for chromosome ids up to `max`, and learns their names.
+    fn grow(&mut self, max: u32) {
+        if (max as usize) < self.names.len() {
+            return;
+        }
+        {
+            let g = lock(self.chroms);
+            for i in self.names.len()..g.len() {
+                self.names.push(g.name(ChromId(i as u32)).into());
+            }
+        }
+        let n = self.names.len();
+        self.first_of.resize(n, NO);
+        self.pending.resize(n, 0);
+        self.post.resize(n, false);
+        self.ord.grow(n);
+        self.sord.grow(n);
     }
-    let mut prev_q: Option<ChromId> = None;
-    let mut stop = ta;
-    for (qi, q) in a.iter().enumerate().take(ta) {
-        if qi == 0 {
-            ord.test(0, q.chrom)?;
+
+    fn name(&self, c: ChromId) -> String {
+        String::from_utf8_lossy(&self.names[c.idx()]).into_owned()
+    }
+
+    fn otest(&mut self, f: usize, c: ChromId, shadow: bool) -> Result<()> {
+        if shadow {
+            // the shadow sweep only looks: its failures are not bedtools'
+            let _ = self.sord.test(f, c, &self.names, self.files);
+            return Ok(());
         }
-        if cur.done() && !inp.run_to_query_end {
-            stop = qi;
-            break;
+        self.ord.test(f, c, &self.names, self.files)
+    }
+
+    fn after(&mut self, q: ChromId, d: ChromId, shadow: bool) -> bool {
+        if shadow { self.sord.after(q, d, &self.names) } else { self.ord.after(q, d, &self.names) }
+    }
+
+    // ---- refusals ----
+
+    fn order_err(&self, c: ChromId, shadow: bool) -> anyhow::Error {
+        if shadow {
+            return self.a_blank_err();
         }
-        let new_chrom = prev_q != Some(q.chrom);
-        prev_q = Some(q.chrom);
-        if cur.done() {
-            continue;
+        anyhow!(
+            "{} and {}: the chromosomes are ordered so that bedtools -sorted never compares the records on {} (it passes {}'s before reaching {}'s, or the other way round), and may miss their overlaps; sort both files the same way, or give the order with --genome (or leave out --sorted)",
+            self.files[0],
+            self.files[1],
+            self.name(c),
+            self.files[1],
+            self.files[0]
+        )
+    }
+
+    fn a_blank_err(&self) -> anyhow::Error {
+        anyhow!(
+            "{}:{}: a blank line before this record: bedtools -sorted stops reading {} there and leaves out the rest of its output; remove the blank line (or leave out --sorted)",
+            self.files[0],
+            self.ta_line,
+            self.files[0]
+        )
+    }
+
+    fn b_blank_err(&self) -> anyhow::Error {
+        anyhow!(
+            "{}:{}: a blank line before this record: bedtools -sorted stops reading {} there and misses the overlaps of the records after it; remove the blank line (or leave out --sorted)",
+            self.files[1],
+            self.tb_line,
+            self.files[1]
+        )
+    }
+
+    // ---- B ----
+
+    /// Reads B's next chunk and learns what it shows: its chromosomes, a
+    /// blank line. `None` at the end of B.
+    fn load(&mut self) -> Result<Option<Chunk>> {
+        let Some(c) = self.b.next()? else {
+            self.b_eof = true;
+            return Ok(None);
+        };
+        self.grow(c.max_chrom);
+        if self.tb == NO
+            && let Some(k) = c.blank
+        {
+            let r = c.recs[k as usize];
+            self.tb = c.base + k as u64;
+            self.tb_line = c.line(&r);
+            self.tb_rec = Some(r);
+            self.post[r.chrom.idx()] = true;
+        }
+        for &(k, ch) in &c.trans {
+            let g = c.base + k as u64;
+            if self.first_of[ch.idx()] == NO {
+                self.first_of[ch.idx()] = g;
+            }
+            self.trans.push((g, ch));
+            if g >= self.tb {
+                self.post[ch.idx()] = true;
+            }
+            match self.pending[ch.idx()] {
+                0 => {}
+                _ if g >= self.tb => return Err(self.b_blank_err()),
+                p => return Err(self.order_err(ch, p == 2)),
+            }
+        }
+        Ok(Some(c))
+    }
+
+    /// Reads the rest of B (for what it shows; nothing is kept).
+    fn drain(&mut self) -> Result<()> {
+        while !self.b_eof {
+            if let Some(c) = self.load()? {
+                self.b.recycle(c);
+            }
+        }
+        Ok(())
+    }
+
+    /// The record the cursor is at, as bedtools sees B: `None` at the end,
+    /// and at a blank line.
+    #[inline(always)]
+    fn peek(&mut self) -> Result<Option<Rec>> {
+        if let Some(&r) = self.cur.c.recs.get(self.pos)
+            && self.idx != self.tb
+        {
+            return Ok(Some(r));
+        }
+        self.peek_slow()
+    }
+
+    #[cold]
+    fn peek_slow(&mut self) -> Result<Option<Rec>> {
+        loop {
+            if self.trunc {
+                return Ok(None);
+            }
+            if self.pos < self.cur.c.recs.len() {
+                // the blank line: bedtools' B ends here; read the rest to
+                // know what it misses
+                self.trunc = true;
+                self.drain()?;
+                return Ok(None);
+            }
+            if self.b_eof {
+                return Ok(None);
+            }
+            let Some(c) = self.load()? else { return Ok(None) };
+            let seq = self.nseq;
+            self.nseq += 1;
+            let old = std::mem::replace(&mut self.cur, BChunk { seq, c });
+            self.pos = 0;
+            if self.o.keep == Keep::Text && !old.c.recs.is_empty() {
+                self.kept.push_back(old);
+                self.release();
+            } else {
+                self.b.recycle(old.c);
+            }
+            if let Some(&r) = self.cur.c.recs.first()
+                && self.idx != self.tb
+            {
+                return Ok(Some(r));
+            }
+        }
+    }
+
+    /// Moves the cursor on by one record.
+    #[inline(always)]
+    fn step_b(&mut self) {
+        self.pos += 1;
+        self.idx += 1;
+    }
+
+    /// Lets go of chunks behind the cursor that no cached record needs;
+    /// when more than a few are held for a few long-lived records, moves
+    /// those records' lines to the arena.
+    fn release(&mut self) {
+        let oldest = |cache: &[Entry]| cache.iter().filter(|e| e.chunk != ARENA).map(|e| e.chunk).min().unwrap_or(NO);
+        let mut need = oldest(&self.cache[self.head..]);
+        if self.kept.len() > KEEP_BEHIND && need < self.cur.seq - 1 {
+            // keep the chunk just behind the cursor, move lines out of the
+            // older ones (and compact the arena if it is mostly garbage)
+            let keep_from = self.cur.seq - 1;
+            let live: usize =
+                self.cache[self.head..].iter().filter(|e| e.chunk == ARENA).map(|e| e.r.len as usize).sum();
+            let compact = self.arena.len() > 2 * live + chunk_size();
+            let (mut arena, old) = if compact {
+                (Vec::with_capacity(2 * live), std::mem::take(&mut self.arena))
+            } else {
+                (std::mem::take(&mut self.arena), Vec::new())
+            };
+            let front = self.kept[0].seq;
+            for e in &mut self.cache[self.head..] {
+                let text: &[u8] = if e.chunk == ARENA {
+                    if !compact {
+                        continue;
+                    }
+                    &old
+                } else if e.chunk < keep_from {
+                    &self.kept[(e.chunk - front) as usize].c.text
+                } else {
+                    continue;
+                };
+                let off = arena.len() as u64;
+                arena.extend_from_slice(e.r.line(text));
+                e.r = e.r.with_off(off);
+                e.chunk = ARENA;
+            }
+            self.arena = arena;
+            need = oldest(&self.cache[self.head..]);
+        }
+        while let Some(f) = self.kept.front()
+            && f.seq < need
+        {
+            let f = self.kept.pop_front().expect("a front chunk");
+            self.b.recycle(f.c);
+        }
+    }
+
+    fn clear_cache(&mut self) {
+        self.cache.clear();
+        self.head = 0;
+    }
+
+    /// Whether B is used up for bedtools: no current record, nothing
+    /// cached.
+    #[inline]
+    fn done(&mut self) -> Result<bool> {
+        Ok(self.head == self.cache.len() && self.peek()?.is_none())
+    }
+
+    // ---- the sweep ----
+
+    /// `scanCache`: hits among the cached records, in cache order.
+    #[inline]
+    fn scan(&mut self, q: &Rec, pk: &mut Option<&mut Package>) -> u32 {
+        let (qs, qe) = (q.wstart(), q.wend());
+        let (test, keep) = (&self.o.test, self.o.keep);
+        let (cur, kept, arena) = (&self.cur, &self.kept, &self.arena);
+        let head = self.head;
+        let v = &mut self.cache;
+        let (mut w, mut r) = (head, head);
+        let mut n = 0;
+        while r < v.len() {
+            let e = &mut v[r];
+            // a record on another chromosome, or one A has passed, goes
+            if e.r.chrom == q.chrom && qs < e.r.wend() {
+                if test(q, &e.r) {
+                    n += 1;
+                    if let Some(p) = pk.as_deref_mut() {
+                        put_hit(keep, e, p, cur, kept, arena);
+                    }
+                } else if e.r.wstart() >= qe {
+                    break;
+                }
+                if w != r {
+                    v[w] = v[r];
+                }
+                w += 1;
+            }
+            r += 1;
+        }
+        if w < r {
+            // the records kept go back in front of the rest
+            v.copy_within(head..w, head + (r - w));
+            self.head = head + (r - w);
+            if self.head > 4096 && self.head * 2 > v.len() {
+                v.drain(..self.head);
+                self.head = 0;
+            }
+        }
+        n
+    }
+
+    /// The rest of `masterScan`: reads on from the current record while it
+    /// is on A's chromosome and starts before A's end. Also returns the
+    /// line of the first hit that A has already passed (one that only
+    /// touches A's start, with `-e`): bedtools frees such a record at
+    /// once, and prints whatever record it reads next into its memory.
+    #[inline]
+    fn advance(&mut self, q: &Rec, pk: &mut Option<&mut Package>) -> Result<(u32, Option<u64>)> {
+        let (qs, qe) = (q.wstart(), q.wend());
+        let (mut n, mut freed) = (0, None);
+        while let Some(r) = self.peek()? {
+            if r.chrom != q.chrom || r.wstart() >= qe {
+                break;
+            }
+            let h = (self.o.test)(q, &r);
+            if qs < r.wend() {
+                self.cache.push(Entry { r, chunk: self.cur.seq, pk: 0, poff: 0 });
+                if h {
+                    n += 1;
+                    if let Some(p) = pk.as_deref_mut() {
+                        let e = self.cache.last_mut().expect("just pushed");
+                        put_hit(self.o.keep, e, p, &self.cur, &self.kept, &self.arena);
+                    }
+                }
+            } else if h {
+                n += 1;
+                if freed.is_none() {
+                    freed = Some(self.cur.c.line(&r));
+                }
+            }
+            self.step_b();
+        }
+        Ok((n, freed))
+    }
+
+    /// bedtools' work for one A record (`shadow`: mmbt's sweep past a blank
+    /// line in A, which only counts): its hits, and the B line of a freed
+    /// hit.
+    fn step(&mut self, q: &Rec, shadow: bool, mut pk: Option<&mut Package>) -> Result<(u32, Option<u64>)> {
+        let c = q.chrom;
+        let new_chrom = self.prev_q != Some(c);
+        self.prev_q = Some(c);
+        if self.done()? {
+            if new_chrom {
+                self.unmet(c, shadow)?;
+            }
+            self.check_post(q)?;
+            return Ok((0, None));
         }
         // chromChange
         if new_chrom {
-            ord.test(0, q.chrom)?;
+            self.otest(0, c, shadow)?;
         }
-        if let Some(r) = cur.b.get(cur.cur) {
-            ord.test(1, r.chrom)?;
+        let first = self.peek()?;
+        if let Some(r) = first {
+            self.otest(1, r.chrom, shadow)?;
         }
-        let mut ahead = false;
-        let mut skipped = false;
-        if let Some(r) = cur.b.get(cur.cur)
-            && r.chrom != q.chrom
+        let (mut ahead, mut skipped) = (false, false);
+        if let Some(r) = first
+            && r.chrom != c
         {
-            if ord.after(q.chrom, r.chrom) {
+            if self.after(c, r.chrom, shadow) {
                 skipped = true;
                 let mut old = r.chrom;
-                while cur.cur < tb && ord.after(q.chrom, b[cur.cur].chrom) {
-                    cur.cur += 1;
-                    let Some(r) = cur.b.get(cur.cur) else { break };
-                    if r.chrom != old {
-                        ord.test(1, r.chrom)?;
+                while let Some(r) = self.peek()?
+                    && self.after(c, r.chrom, shadow)
+                {
+                    self.step_b();
+                    if let Some(r) = self.peek()?
+                        && r.chrom != old
+                    {
+                        self.otest(1, r.chrom, shadow)?;
                         old = r.chrom;
                     }
                 }
-                cur.cache.clear();
+                self.clear_cache();
             } else {
                 ahead = true;
             }
         }
         if new_chrom {
-            clean[q.chrom.idx()] = b_first(q.chrom).is_none_or(|f| f == cur.cur);
-        } else if skipped {
-            clean[q.chrom.idx()] = false;
-        }
-        let mut n = 0u32;
-        let mut hit = |k: u32| {
-            n += 1;
-            if keep {
-                keys.push(k);
+            // whether A's records on `c` meet B's from the first one on
+            match self.peek()? {
+                Some(r) if r.chrom == c => {
+                    if self.first_of[c.idx()] != self.idx {
+                        return Err(self.order_err(c, shadow));
+                    }
+                }
+                _ => self.unknown_or_unmet(c, shadow)?,
             }
-        };
-        cur.scan(q, test, &mut hit);
-        if !ahead
-            && let Some(k) = cur.advance(q, test, &mut hit)
-            && inp.shows_b
-        {
-            bail!(
-                "{}:{}: this record only touches {} line {}, which counts with -e and -f alone; bedtools -sorted frees such a record before printing it and prints another B record in its place; leave out --sorted",
-                inp.names[1],
-                line_of(inp.texts[1], b[k].off()),
-                inp.names[0],
-                line_of(inp.texts[0], q.off())
-            );
+        } else if skipped {
+            self.unknown_or_unmet(c, shadow)?;
         }
-        counts[qi] = n;
+        let mut n = self.scan(q, &mut pk);
+        let mut freed = None;
+        if !ahead {
+            let (k, f) = self.advance(q, &mut pk)?;
+            n += k;
+            freed = f;
+        }
+        self.check_post(q)?;
+        Ok((n, freed))
     }
 
-    if !inp.genome {
-        // closeOut: the rest of A (after an early stop or a blank line),
-        // then the rest of B, are read for the order checks
-        for q in a.range(stop, na) {
-            ord.test(0, q.chrom)?;
+    /// A is on chromosome `c` while B's cursor is elsewhere: fine if B has
+    /// no records on `c`; refused if it has (A's records never meet them);
+    /// left pending if B has not shown yet.
+    fn unknown_or_unmet(&mut self, c: ChromId, shadow: bool) -> Result<()> {
+        let f = self.first_of[c.idx()];
+        if f != NO {
+            if f < self.tb {
+                return Err(self.order_err(c, shadow));
+            }
+            // only after B's blank line: refused unless the cursor is there
+            // (then `check_post` decides)
+            if !self.trunc {
+                return Err(self.b_blank_err());
+            }
+            return Ok(());
         }
-        for r in &b[cur.cur..] {
-            ord.test(1, r.chrom)?;
+        if !self.b_eof {
+            self.pending[c.idx()] = if shadow { 2 } else { 1 };
+        }
+        Ok(())
+    }
+
+    /// A starts chromosome `c` once B is used up (and all read): refused if
+    /// B had records on it before any blank line (bedtools passed them).
+    fn unmet(&mut self, c: ChromId, shadow: bool) -> Result<()> {
+        let f = self.first_of[c.idx()];
+        if f != NO && f < self.tb {
+            return Err(self.order_err(c, shadow));
+        }
+        Ok(())
+    }
+
+    /// Once B's cursor has reached a blank line: refuses an A record that
+    /// would have read on to the record after it, or that is on a
+    /// chromosome B has records on after it.
+    #[inline]
+    fn check_post(&self, q: &Rec) -> Result<()> {
+        if !self.trunc {
+            return Ok(());
+        }
+        let t = self.tb_rec.expect("a blank line in B");
+        let reaches = if q.chrom == t.chrom { q.wend() > t.wstart() } else { self.post[q.chrom.idx()] };
+        if reaches {
+            return Err(self.b_blank_err());
+        }
+        Ok(())
+    }
+
+    /// Ends bedtools' sweep where the cursor is.
+    fn end_main(&mut self, phase: Phase) {
+        self.phase = phase;
+        self.main_cur = self.idx;
+        if phase == Phase::Shadow {
+            self.sord = self.ord.clone();
+        }
+    }
+
+    /// What follows A: the rest of B read and checked, then bedtools'
+    /// `closeOut` and the checks in its destructor.
+    fn finish(&mut self) -> Result<()> {
+        if self.phase == Phase::Main {
+            self.main_cur = self.idx;
+        }
+        self.drain()?;
+        if self.o.genome {
+            return Ok(());
+        }
+        // closeOut: the rest of B from where bedtools' cursor was (the rest
+        // of A was tested as it was read)
+        let i = self.trans.partition_point(|&(g, _)| g <= self.main_cur);
+        let mut tests: Vec<ChromId> = Vec::new();
+        if i > 0 && self.main_cur < self.b.records() {
+            tests.push(self.trans[i - 1].1);
+        }
+        tests.extend(self.trans[i..].iter().map(|&(_, c)| c));
+        for c in tests {
+            self.ord.test(1, c, &self.names, self.files)?;
         }
         // the destructor: once names are known not to be the order, every
         // chromosome of B must have been seen in A
-        if ord.lexico_disproven {
-            let mut missing: Vec<ChromId> = (0..nchroms as u32)
+        if self.ord.lexico_disproven {
+            let mut missing: Vec<ChromId> = (0..self.names.len() as u32)
                 .map(ChromId)
-                .filter(|c| ord.seen[1][c.idx()] != NONE && ord.seen[0][c.idx()] == NONE)
+                .filter(|c| self.ord.seen[1][c.idx()] != NONE && self.ord.seen[0][c.idx()] == NONE)
                 .collect();
-            missing.sort_by_key(|c| ord.lex[c.idx()]);
+            missing.sort_by(|x, y| self.names[x.idx()].cmp(&self.names[y.idx()]));
             if let Some(&c) = missing.first() {
                 bail!(
                     "{}: chromosome {} is not in {}, and the chromosomes are not in name order, so bedtools -sorted cannot place it (it stops here); give their order with --genome",
-                    inp.names[1],
-                    ord.name(c),
-                    inp.names[0]
+                    self.files[1],
+                    self.name(c),
+                    self.files[0]
                 );
             }
         }
+        Ok(())
     }
-
-    // bedtools has not failed; find where its answer may be wrong: a
-    // chromosome whose records did not meet from the start, one with B
-    // records past a blank line, and A records past a blank line
-    let mut suspect = vec![false; nchroms];
-    for c in 0..nchroms {
-        let (ra, rb) = (inp.runs[0][c], inp.runs[1][c]);
-        suspect[c] = ra.0 < ra.1 && rb.0 < rb.1 && (!clean[c] || rb.1 as usize > tb);
-    }
-    for q in a.range(ta, na) {
-        suspect[q.chrom.idx()] = true;
-    }
-    if suspect.iter().any(|&s| s) {
-        let mut starts = vec![0usize; na + 1];
-        for i in 0..na {
-            starts[i + 1] = starts[i] + counts[i] as usize;
-        }
-        let mut ks: Vec<u32> = Vec::new();
-        for c in (0..nchroms).filter(|&c| suspect[c]) {
-            let ((alo, ahi), (blo, bhi)) = (inp.runs[0][c], inp.runs[1][c]);
-            let (alo, ahi) = (alo as usize, ahi as usize);
-            let mut alone = Cursor::new(&b[..bhi.max(blo) as usize], blo as usize);
-            for (i, q) in (alo..ahi).zip(a.range(alo, ahi)) {
-                ks.clear();
-                let mut hit = |k: u32| ks.push(k);
-                alone.scan(q, test, &mut hit);
-                alone.advance(q, test, &mut hit);
-                if i >= ta {
-                    if (inp.prints)(ks.len()) {
-                        let r = a.range(ta, ta + 1).next().expect("ta < na");
-                        bail!(
-                            "{}:{}: a blank line before this record: bedtools -sorted stops reading {} there and leaves out the rest of its output; remove the blank line (or leave out --sorted)",
-                            inp.names[0],
-                            line_of(inp.texts[0], r.off()),
-                            inp.names[0]
-                        );
-                    }
-                    continue;
-                }
-                let same = match inp.need {
-                    Need::Any => (counts[i] > 0) == !ks.is_empty(),
-                    Need::Count => counts[i] as usize == ks.len(),
-                    Need::Keys => keys[starts[i]..starts[i + 1]] == ks[..],
-                };
-                if same {
-                    continue;
-                }
-                if bhi as usize > tb {
-                    bail!(
-                        "{}:{}: a blank line before this record: bedtools -sorted stops reading {} there and misses the overlaps of the records after it; remove the blank line (or leave out --sorted)",
-                        inp.names[1],
-                        line_of(inp.texts[1], b[tb].off()),
-                        inp.names[1]
-                    );
-                }
-                bail!(
-                    "{} and {}: the chromosomes are ordered so that bedtools -sorted never compares the records on {} (it would print {} hits for {} line {}, not {}); sort both files the same way, or give the order with --genome",
-                    inp.names[0],
-                    inp.names[1],
-                    ord.name(ChromId(c as u32)),
-                    counts[i],
-                    inp.names[0],
-                    line_of(inp.texts[0], q.off()),
-                    ks.len()
-                );
-            }
-        }
-    }
-    Ok(Swept { counts, keys, end: ta })
 }
 
-/// Checks that `recs` (from `name`, text `text`) is sorted as `--sorted`
-/// needs, as bedtools checks each record it reads: a chromosome's records
-/// together, by start; with a genome file of `genome` chromosomes (ids
-/// `0..genome`, in its order), on its chromosomes, in its order. Returns
-/// each chromosome's records (`lo..hi`, empty if none).
-pub(crate) fn check_sorted<'r>(
-    recs: impl Iterator<Item = &'r Rec>,
-    name: &str,
-    text: &[u8],
-    chroms: &Chroms,
-    genome: Option<(usize, &str)>,
-) -> Result<Vec<(u32, u32)>> {
-    let mut runs = vec![(0u32, 0u32); chroms.len()];
-    let mut prev: Option<&Rec> = None;
-    let cname = |c: ChromId| String::from_utf8_lossy(chroms.name(c)).into_owned();
-    let line = |r: &Rec| line_of(text, r.off());
-    for (i, r) in recs.enumerate() {
-        let i = u32::try_from(i).map_err(|_| anyhow::anyhow!("{name}: more than 2^32 records"))?;
-        match prev {
-            Some(p) if p.chrom == r.chrom => {
-                if r.start < p.start {
-                    bail!(
-                        "{name}:{}: not sorted: the start {} is below the start before it, {} (--sorted needs each file sorted by chromosome, then start)",
-                        line(r),
-                        r.start,
-                        p.start
-                    );
-                }
-                runs[r.chrom.idx()].1 = i + 1;
+/// Puts a hit into a package: its coordinates, and its line (copied once
+/// per package).
+#[inline(always)]
+fn put_hit(keep: Keep, e: &mut Entry, p: &mut Package, cur: &BChunk, kept: &VecDeque<BChunk>, arena: &[u8]) {
+    match keep {
+        Keep::Count => {}
+        Keep::Coords => p.hits.push(e.r),
+        Keep::Text => {
+            if e.pk != p.seq + 1 {
+                let text: &[u8] = if e.chunk == ARENA {
+                    arena
+                } else if e.chunk == cur.seq {
+                    &cur.c.text
+                } else {
+                    &kept[(e.chunk - kept[0].seq) as usize].c.text
+                };
+                e.poff = p.btext.len() as u64;
+                p.btext.extend_from_slice(e.r.line(text));
+                e.pk = p.seq + 1;
             }
-            _ => {
-                if let Some((g, gname)) = genome {
-                    if r.chrom.idx() >= g {
-                        bail!("{name}:{}: chromosome {} is not in the genome file {gname}", line(r), cname(r.chrom));
-                    }
-                    if let Some(p) = prev
-                        && r.chrom.0 < p.chrom.0
-                    {
-                        bail!(
-                            "{name}:{}: not sorted: chromosome {} comes after {}, but the genome file {gname} lists it first",
-                            line(r),
-                            cname(r.chrom),
-                            cname(p.chrom)
-                        );
-                    }
-                }
-                if runs[r.chrom.idx()].1 > 0 {
-                    bail!(
-                        "{name}:{}: not sorted: chromosome {} comes back after another (--sorted needs each file sorted by chromosome, then start)",
-                        line(r),
-                        cname(r.chrom)
-                    );
-                }
-                runs[r.chrom.idx()] = (i, i + 1);
-            }
+            p.hits.push(e.r.with_off(e.poff));
         }
-        prev = Some(r);
     }
-    Ok(runs)
+}
+
+/// Runs bedtools' sweep over A and B (each checked to be sorted as it is
+/// read), handing each chunk of A with its hits to `emit`, in order. Fails
+/// where bedtools fails, or where bedtools may print a wrong result (see
+/// the module notes), possibly after some output.
+pub(crate) fn sweep<T: Fn(&Rec, &Rec) -> bool, P: Fn(usize) -> bool>(
+    a: &mut BedStream<'_>,
+    b: &mut BedStream<'_>,
+    chroms: &Mutex<Chroms>,
+    o: &SweepOpts<T, P>,
+    emit: &mut dyn FnMut(Package) -> Result<()>,
+) -> Result<()> {
+    let files = [a.name.clone(), b.name.clone()];
+    let genome = o.genome;
+    let mut s = Sweep {
+        o,
+        files: [&files[0], &files[1]],
+        chroms,
+        b,
+        names: Vec::new(),
+        ord: Order { genome, ..Order::default() },
+        sord: Order { genome, ..Order::default() },
+        cur: BChunk { seq: NO, c: Chunk::default() },
+        pos: 0,
+        idx: 0,
+        kept: VecDeque::new(),
+        nseq: 0,
+        b_eof: false,
+        cache: Vec::new(),
+        head: 0,
+        arena: Vec::new(),
+        first_of: Vec::new(),
+        trans: Vec::new(),
+        pending: Vec::new(),
+        tb: NO,
+        tb_line: 0,
+        tb_rec: None,
+        trunc: false,
+        post: Vec::new(),
+        phase: Phase::Main,
+        prev_q: None,
+        main_cur: 0,
+        ta_line: 0,
+    };
+    // bedtools reads B's first record before anything
+    if let Some(r) = s.peek()? {
+        s.otest(1, r.chrom, false)?;
+    }
+    let mut qi = 0u64;
+    let mut pseq = 0u64;
+    while let Some(ch) = a.next()? {
+        s.grow(ch.max_chrom);
+        let n = ch.recs.len();
+        let end = if s.phase == Phase::Main { n } else { 0 };
+        let mut pk = Package { seq: pseq, counts: vec![0; end], hits: Vec::new(), btext: Vec::new(), end, a: ch };
+        for i in 0..n {
+            let q = pk.a.recs[i];
+            if s.phase == Phase::Main {
+                if q.after_blank() {
+                    s.ta_line = pk.a.line(&q);
+                    s.end_main(Phase::Shadow);
+                    pk.end = i;
+                } else {
+                    if qi == 0 {
+                        s.otest(0, q.chrom, false)?;
+                    }
+                    if !o.run_to_query_end && s.done()? {
+                        s.end_main(Phase::Stopped);
+                        pk.end = i;
+                    } else {
+                        let (k, freed) = s.step(&q, false, Some(&mut pk))?;
+                        if let Some(bl) = freed
+                            && o.shows_b
+                        {
+                            bail!(
+                                "{}:{bl}: this record only touches {} line {}, which counts with -e and -f alone; bedtools -sorted frees such a record before printing it and prints another B record in its place; leave out --sorted",
+                                s.files[1],
+                                s.files[0],
+                                pk.a.line(&q)
+                            );
+                        }
+                        pk.counts[i] = k;
+                        qi += 1;
+                        continue;
+                    }
+                }
+            }
+            match s.phase {
+                Phase::Stopped => {
+                    let c = q.chrom;
+                    if s.prev_q != Some(c) {
+                        s.prev_q = Some(c);
+                        s.unmet(c, false)?;
+                    }
+                    s.check_post(&q)?;
+                }
+                Phase::Shadow => {
+                    let (k, _) = s.step(&q, true, None)?;
+                    if (o.prints)(k as usize) {
+                        return Err(s.a_blank_err());
+                    }
+                }
+                Phase::Main => unreachable!("handled above"),
+            }
+            // closeOut reads the rest of A for the order checks
+            if !genome {
+                s.otest(0, q.chrom, false)?;
+            }
+            qi += 1;
+        }
+        if pk.end > 0 {
+            pk.counts.truncate(pk.end);
+            emit(pk)?;
+            pseq += 1;
+        } else {
+            a.recycle(pk.a);
+        }
+    }
+    s.finish()
 }

@@ -1,19 +1,47 @@
 //! The mmbt command.
 
+mod bedtools_args;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mmbt::Chroms;
-use mmbt::ops::colops::ColOps;
-use mmbt::ops::intersect::{IntersectOpts, Mode, StrandRule, intersect};
-use mmbt::ops::merge::{MergeOpts, StrandMode, merge};
-use mmbt::ops::sort::{SortOpts, sort};
-use mmbt::parse::bed::{BedOpts, read_bed};
-use mmft::io::output::Out;
+use mmbt::{BedOpts, ColOps, IntersectOpts, MergeOpts, Mode, Out, SortOpts, StrandMode, StrandRule, intersect, merge, read_bed, sort};
 use std::io::Write;
 use std::path::PathBuf;
 
+/// What `mmbt --help` adds below the commands: the conventions, and
+/// bedtools' command lines beside mmbt's.
+const AFTER_HELP: &str = "\
+Inputs are BED files (0-based, half-open), plain, gzip, BGZF or zstd; `-` reads stdin. Output goes
+to stdout, or to --output FILE (`.gz` writes BGZF). Errors go to stderr as `mmbt: FILE:LINE: what is
+wrong`, with what to change. Exit status: 0 done, 1 an error (part of the output may already be
+out, as with bedtools: use it only after a 0), 2 a wrong command line.
+
+Each command prints what this bedtools 2.31.1 command line prints, byte for byte:
+  bedtools sort -i F [-g G]               mmbt sort F [-g G]
+  bedtools merge -i F [-d N -c C -o OPS]  mmbt merge F [-d N -c C -o OPS]
+  bedtools intersect -a A -b B            mmbt intersect A B
+    ... -wa                               mmbt intersect A B --whole
+    ... -wa -wb                           mmbt join A B
+    ... -wb                               mmbt join A B --part
+    ... -wo                               mmbt join A B --bp
+    ... -loj                              mmbt join A B --keep-unmatched
+    ... -wao                              mmbt join A B --keep-unmatched --bp
+    ... -u                                mmbt filter A B
+    ... -v                                mmbt filter A B --invert
+    ... -c                                mmbt count A B
+    -sorted, -sortout, -header            --sorted, --sort-hits, --header
+    -f, -F, -r, -e, -s, -S, -g            the same
+A bedtools command line given to mmbt is answered with its mmbt form.";
+
 #[derive(Parser)]
-#[command(name = "mmbt", version, about = "A minimal, fast interval toolkit with bedtools-identical output")]
+#[command(
+    name = "mmbt",
+    version,
+    long_version = concat!(env!("CARGO_PKG_VERSION"), " (output matches bedtools 2.31.1)"),
+    about = "A minimal, fast interval toolkit with bedtools-identical output",
+    after_help = AFTER_HELP
+)]
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
@@ -52,8 +80,8 @@ impl Io {
 struct Pair {
     /// Query BED (A): what is printed, in its order; `-` for stdin
     a: PathBuf,
-    /// Database BED (B): what A is tested against, held in memory; `-`
-    /// for stdin (not both)
+    /// Database BED (B): what A is tested against, held in memory (streamed
+    /// with --sorted); `-` for stdin (not both)
     b: PathBuf,
     /// Write to this file instead of stdout (`.gz` writes BGZF)
     #[arg(long, value_name = "FILE")]
@@ -99,10 +127,10 @@ struct Overlap {
     /// Print A's header lines first
     #[arg(long)]
     header: bool,
-    /// Both files are sorted by chromosome, then start: sweep through them
-    /// together, as bedtools' -sorted does (hits then come in B's order,
-    /// and bedtools' sweep misses some hits of zero-length records, which
-    /// mmbt reproduces)
+    /// Both files are sorted by chromosome, then start: stream through
+    /// them together, in little memory, as bedtools' -sorted does (hits
+    /// then come in B's order, and bedtools' sweep misses some hits of
+    /// zero-length records, which mmbt reproduces)
     #[arg(long)]
     sorted: bool,
     /// A genome file (a `.fai`, a `name<TAB>length` file, or a FASTA with a
@@ -115,23 +143,22 @@ struct Overlap {
 
 impl Overlap {
     fn opts(&self, mode: Mode, sort_hits: bool, threads: usize) -> IntersectOpts {
-        IntersectOpts {
-            mode,
-            frac_a: self.frac_a,
-            frac_b: self.frac_b,
-            reciprocal: self.reciprocal,
-            either: self.either,
-            strand: match (self.same_strand, self.opposite_strand) {
-                (true, _) => StrandRule::Same,
-                (_, true) => StrandRule::Opposite,
-                _ => StrandRule::Any,
-            },
-            header: self.header,
-            sort_hits,
-            sorted: self.sorted,
-            genome: self.genome.clone(),
-            threads,
-        }
+        let mut o = IntersectOpts::new(mode);
+        o.frac_a = self.frac_a;
+        o.frac_b = self.frac_b;
+        o.reciprocal = self.reciprocal;
+        o.either = self.either;
+        o.strand = match (self.same_strand, self.opposite_strand) {
+            (true, _) => StrandRule::Same,
+            (_, true) => StrandRule::Opposite,
+            _ => StrandRule::Any,
+        };
+        o.header = self.header;
+        o.sort_hits = sort_hits;
+        o.sorted = self.sorted;
+        o.genome = self.genome.clone();
+        o.threads = threads;
+        o
     }
 }
 
@@ -141,6 +168,9 @@ enum Cmd {
     ///
     /// Prints what `bedtools sort -i FILE [-g GENOME] [-header]` prints,
     /// byte for byte, including the order of records with equal starts.
+    ///
+    /// Examples: `mmbt sort x.bed > x.sorted.bed`; `mmbt sort x.bed -g
+    /// genome.fa.fai --output x.sorted.bed.gz`.
     Sort {
         #[command(flatten)]
         io: Io,
@@ -198,7 +228,7 @@ enum Cmd {
     /// Prints what `bedtools intersect -a A -b B` prints, byte for byte:
     /// one line per overlapping pair, in A's order, the hits of one A
     /// record in bedtools' order (see --sort-hits). Neither file needs to
-    /// be sorted; B is held in memory.
+    /// be sorted; B is held in memory (with --sorted both are streamed).
     ///
     /// Examples: `mmbt intersect genes.bed repeats.bed`; `mmbt intersect
     /// a.bed b.bed --whole -f 0.5 -r`.
@@ -264,7 +294,10 @@ enum Cmd {
     /// Print each A record with the number of B records it overlaps
     ///
     /// Prints what `bedtools intersect -a A -b B -c` prints, byte for
-    /// byte.
+    /// byte: A's line, a tab, and the count.
+    ///
+    /// Examples: `mmbt count windows.bed reads.bed`; `mmbt count
+    /// windows.bed reads.bed --sorted -g genome.fa.fai`.
     Count {
         #[command(flatten)]
         io: Pair,
@@ -328,7 +361,9 @@ fn run() -> Result<()> {
     match cli.cmd {
         Cmd::Sort { io, genome, header } => {
             let mut out = io.out()?;
-            sort(io.input(), &mut out, &SortOpts { genome, header, threads: io.threads() })?;
+            let mut o = SortOpts::default();
+            (o.genome, o.header, o.threads) = (genome, header, io.threads());
+            sort(io.input(), &mut out, &o)?;
             out.finish().context("writing the output")?;
         }
         Cmd::Merge { io, distance, strand, only_strand, columns, ops, delim, prec, header } => {
@@ -344,7 +379,9 @@ fn run() -> Result<()> {
                 _ => None,
             };
             let mut out = io.out()?;
-            merge(io.input(), &mut out, &MergeOpts { distance, strand, ops, header, threads: io.threads() })?;
+            let mut o = MergeOpts::default();
+            (o.distance, o.strand, o.ops, o.header, o.threads) = (distance, strand, ops, header, io.threads());
+            merge(io.input(), &mut out, &o)?;
             out.finish().context("writing the output")?;
         }
         Cmd::Intersect { io, overlap: o, whole, sort_hits } => {
@@ -390,6 +427,13 @@ fn run() -> Result<()> {
 }
 
 fn main() {
+    // bedtools' syntax, typed by habit: answer with mmbt's form rather than
+    // let clap misread it (`-header` would print the help and exit 0)
+    let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(m) = bedtools_args::hint(&args) {
+        eprintln!("mmbt: {m}");
+        std::process::exit(2);
+    }
     if let Err(e) = run() {
         // a closed pipe (`| head`) ends the output quietly
         if e

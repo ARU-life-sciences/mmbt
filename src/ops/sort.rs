@@ -28,8 +28,10 @@ use mmft::io::output::Out;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// Options for [`sort`].
-#[derive(Clone, Debug, Default)]
+/// Options for [`sort`]: start from `SortOpts::default()` (by name,
+/// [`crate::default_threads`] threads) and set what differs.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SortOpts {
     /// order chromosomes as this file lists them (`-g`/`-faidx`)
     pub genome: Option<PathBuf>,
@@ -37,6 +39,12 @@ pub struct SortOpts {
     pub header: bool,
     /// threads
     pub threads: usize,
+}
+
+impl Default for SortOpts {
+    fn default() -> SortOpts {
+        SortOpts { genome: None, header: false, threads: crate::default_threads() }
+    }
 }
 
 /// Records grouped by chromosome id, in file order within each.
