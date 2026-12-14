@@ -477,6 +477,27 @@ lengths. The output file has no short flag because `merge` (and later `groupby`-
 keep bedtools' `-c COLS -o OPS`; `--delim` and `--prec` are long only. `-d` takes sizes
 (`-d 1k`) and negative values.
 
+Run log (2026-12-14, mm-io 0.2's `mmio::log`, as every mm* tool): stdout is only the data; stderr
+has a start line, progress for work over 2 s, details with `--verbose`, and a summary with wall
+time, CPU and peak memory, then any error as `mmbt: error: ...`. `main` starts it after parsing
+(a bedtools command line and clap's errors exit 2 before it starts) and ends every run through
+`Run::fail`/`Run::exit`, a closed stdout with status 0. The library emits only details and
+progress, as mmio asks of libraries: `read FILE: N records (SIZE)` per whole file read, `indexed
+N records of B`, the records each stream read; progress over A's records (whole-file overlap,
+added once per 64K-record piece) or over the bytes of both files (`--sorted`, a counting reader
+inside each stream's chunk reader, against the two sizes when both are plain files; for gzip,
+zstd or stdin a count and rate only, as mmft decodes gzip from a map and the compressed bytes
+cannot be counted), and over the bytes of a compressed file or stdin read into memory. mmio's
+shared `LogArgs` is not used: its `-v` would clash with `filter -v` (`--invert`, bedtools'
+`-v`), so mmbt has `--verbose` long only, `-q/--quiet` and `--log FILE`. The `--log` argument
+has its own clap id (`log_file`): with the field's default id `file` it shared `Io::file`'s, and
+the input became the log file, emptied before it was read (found in testing; `tests/cli.rs` and
+a parse test in `main.rs` now check it, and a `--log` file that is an input or the output is
+refused; mm-io 0.2.1's `init` refuses an input as the log file too). mmio 0.2.1's
+`LongLogArgs` (long-only flags, made for mmbt) is not used either: it has no `-q`, which every mm*
+tool has and which clashes with nothing in mmbt. The run log costs nothing measurable: see "Run
+logging against main" in the performance log.
+
 The differential tests (`tests/difftest/mod.rs`) write each case's mmbt and bedtools command
 lines side by side, so the mapping in this table is tested. A hidden `--bedtools` flag that
 prints the matching bedtools command is still an option for later.
@@ -634,6 +655,22 @@ one, and 24 against 13 MB in the three synth `join` rows, which print every pair
 input). On six threads it needs 12-108 MB, mostly output waiting to be written. 1 MiB chunks were
 no faster than 256 KiB in any row on one thread (slower in nine of ten) and used 1.5-3.5x the
 memory.
+
+### Run logging against main (2026-12-14)
+
+The `log` branch (mmio run logging, mmft 0.7.1) against main (6368a99), both built here and
+frozen; the log build at the default level, stderr to a file (so progress would come every
+30 s). bq job 199641 (node-13-23, 6 cores, load average about 106), 5 runs after a warm-up, the
+benches/intersect.sh synth inputs (1M x 10M, sorted copies, gzip copies): every output identical;
+13 rows within noise both ways (log/main 0.90-1.05) except `intersect -j 1` at 1.18 with main's
+runs spread widely (sd 1.3 s). Measured again (job 203172, one core, node load average about
+1,100, 10 runs per build in each order): medians 6.84/6.89 s main, 6.96/7.20 s log. Counted
+instructions instead (valgrind cachegrind, 50k x 500k records, -j 1), which load does not move:
+intersect 648.8 M main, 648.7 M log (649.5 M with -q); sort 511.2 M / 511.3 M; count --sorted
+377.1 M / 377.3 M. The logging adds no measurable work: one atomic add per 64K-record piece or
+per read, one ticker thread waking twice a second, a start line and a summary. Peak memory the
+same (count --sorted on gzip, -j 6, 5 runs each: 51-58 MB main, 48-55 MB log). Results:
+`benches/results/log_vs_main*.2026-12-14.tsv`.
 
 ## Testing
 

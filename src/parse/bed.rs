@@ -686,6 +686,11 @@ pub(crate) fn read_bed_at(
     let name = display_name(path);
     let p = parse_bed(&text, chroms, opts, threads)
         .map_err(|e| anyhow::anyhow!("{name}:{}: {}", e.line, e.kind))?;
+    mmio::log::detail!(
+        "read {name}: {} records ({})",
+        mmio::log::fmt::count(p.recs.len() as u64),
+        mmio::log::fmt::bytes(text.len() as u64)
+    );
     Ok(Bed { text, name, recs: p.recs, ncols: p.ncols, header: p.header })
 }
 

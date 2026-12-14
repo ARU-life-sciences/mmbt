@@ -1,6 +1,6 @@
 [package]
 name = "mmbt"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Max Brown <max.carter-brown@aru.ac.uk>"]
 edition = "2024"
 rust-version = "1.88"
@@ -12,7 +12,7 @@ documentation = "https://docs.rs/mmbt"
 repository = "https://github.com/ARU-life-sciences/mmbt"
 readme = "README.md"
 # all that goes to crates.io, whatever else is in the working tree
-include = ["/src", "/tests", "/examples", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md", "/DESIGN.md"]
+include = ["/src", "/tests", "/examples", "/build.rs", "/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/CHANGELOG.md", "/DESIGN.md"]
 
 [dependencies]
 anyhow = "1.0.94"
@@ -21,7 +21,14 @@ itoa = "1.0"
 memchr = "2.7"
 memmap2 = "0.9"
 # decompression (plain, gzip, BGZF, zstd; sniffed) and the buffered/BGZF writer
-mmft = { version = "0.7.0", default-features = false }
+mmft = { version = "0.7.1", default-features = false }
+# the run log on stderr (start line, progress, summary with CPU and peak
+# memory), shared by the mm* tools; the library only adds details and progress
+mm-io = "0.2"
+
+[build-dependencies]
+# the git commit, for the --log file's provenance record
+mm-io = "0.2"
 
 [features]
 default = ["cli", "zstd"]

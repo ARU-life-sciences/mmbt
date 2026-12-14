@@ -36,9 +36,22 @@ for `-header`, and `-g` for a genome file. `mmbt COMMAND --help` gives the optio
 - Inputs are BED (0-based, half-open), plain, gzip, BGZF or zstd, recognised from their bytes;
   `-` reads stdin. Output goes to stdout, or to `--output FILE` (BGZF if the name ends in `.gz`).
 - `-j` sets the threads (default: `$LSB_DJOB_NUMPROC` in an LSF job, else up to 8).
-- Errors go to stderr as `mmbt: FILE:LINE: ...`, saying what is wrong and what to change. The
-  exit status is 0 when done, 1 on an error (part of the output may already be written, as with
-  bedtools), and 2 for a wrong command line.
+- stdout carries only the data. stderr says what mmbt is doing, as every mm* tool does: a start
+  line, progress on runs of more than 2 s, and a summary with the time, CPU and peak memory (the
+  number to size an LSF job's memory from):
+
+  ```text
+  $ mmbt join as.bed bs.bed --sorted -j 6 > hits.bed
+  mmbt 0.2.0 join · started 2026-12-14 00:49:32 UTC · 6 threads · as.bed (37.8 MB), bs.bed (388 MB)
+  mmbt done in 1.4s · CPU 4.1s (2.9 cores) · peak memory 210 MB
+  ```
+
+  `-q` keeps stderr to warnings and errors, `--verbose` adds details (records read, the index),
+  `--log FILE` writes everything to FILE, and `MM_LOG=quiet|normal|verbose|debug` sets the level
+  for a whole pipeline. (mmbt has no `-v` for this: `filter -v` is `--invert`, as in bedtools.)
+- Errors come last on stderr, as `mmbt: error: FILE:LINE: ...`, saying what is wrong and what to
+  change. The exit status is 0 when done, 1 on an error (part of the output may already be
+  written, as with bedtools), and 2 for a wrong command line.
 - A bedtools command line typed by habit is answered with its mmbt form rather than misread:
 
   ```text

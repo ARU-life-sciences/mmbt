@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mmbt::Chroms;
 use mmbt::{BedOpts, ColOps, IntersectOpts, MergeOpts, Mode, Out, SortOpts, StrandMode, StrandRule, intersect, merge, read_bed, sort};
+use mmio::log::{fmt, step};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -13,9 +14,14 @@ use std::path::PathBuf;
 /// bedtools' command lines beside mmbt's.
 const AFTER_HELP: &str = "\
 Inputs are BED files (0-based, half-open), plain, gzip, BGZF or zstd; `-` reads stdin. Output goes
-to stdout, or to --output FILE (`.gz` writes BGZF). Errors go to stderr as `mmbt: FILE:LINE: what is
-wrong`, with what to change. Exit status: 0 done, 1 an error (part of the output may already be
-out, as with bedtools: use it only after a 0), 2 a wrong command line.
+to stdout, or to --output FILE (`.gz` writes BGZF). Exit status: 0 done, 1 an error (part of the
+output may already be out, as with bedtools: use it only after a 0), 2 a wrong command line.
+
+stderr says what mmbt is doing: a start line (command, threads, inputs), progress on runs of more
+than 2 s, and a summary (time, CPU, peak memory: the number to size an LSF job's memory from).
+Errors come last, as `mmbt: error: FILE:LINE: what is wrong`, with what to change. -q keeps
+stderr to warnings and errors, --verbose adds details, --log FILE writes everything to FILE;
+MM_LOG=quiet|normal|verbose|debug sets the level for a pipeline. stdout carries only the data.
 
 Each command prints what this bedtools 2.31.1 command line prints, byte for byte:
   bedtools sort -i F [-g G]               mmbt sort F [-g G]
@@ -45,6 +51,28 @@ A bedtools command line given to mmbt is answered with its mmbt form.";
 struct Cli {
     #[command(subcommand)]
     cmd: Cmd,
+    #[command(flatten)]
+    log: Log,
+}
+
+/// The run log on stderr, as in every mm* tool (mmio). mmbt has no `-v`
+/// for it: `filter -v` is `--invert`, as bedtools' `-v` is.
+#[derive(clap::Args)]
+struct Log {
+    /// More on stderr: details (inputs read, records, index); twice for
+    /// debug lines
+    #[arg(long, action = clap::ArgAction::Count, global = true)]
+    verbose: u8,
+    /// Only warnings and errors on stderr (and the summary of a run that
+    /// fails)
+    #[arg(short = 'q', long, global = true, conflicts_with = "verbose")]
+    quiet: bool,
+    /// Also write the whole run log, details and debug lines included, to
+    /// FILE
+    // its own id: `file` is also the input's (`Io::file`), and a shared id
+    // made the input the log file
+    #[arg(id = "log_file", long = "log", value_name = "FILE", global = true)]
+    file: Option<PathBuf>,
 }
 
 /// Input file, output file and threads, shared by every command.
@@ -74,6 +102,10 @@ impl Io {
         // mmft writes to stdout for `-`
         Out::open(self.output.as_deref().unwrap_or(std::path::Path::new("-")), self.threads())
     }
+
+    fn finish(&self, out: Out) -> Result<()> {
+        finish(out, self.output.as_deref())
+    }
 }
 
 /// The two inputs of the overlap commands, output file and threads.
@@ -100,6 +132,20 @@ impl Pair {
     fn out(&self) -> Result<Out> {
         Out::open(self.output.as_deref().unwrap_or(std::path::Path::new("-")), self.threads())
     }
+
+    fn finish(&self, out: Out) -> Result<()> {
+        finish(out, self.output.as_deref())
+    }
+}
+
+/// Flushes the output; a file written is a step of the run log.
+fn finish(out: Out, path: Option<&std::path::Path>) -> Result<()> {
+    out.finish().context("writing the output")?;
+    if let Some(p) = path.filter(|p| p.as_os_str() != "-") {
+        let size = std::fs::metadata(p).map(|m| fmt::bytes(m.len())).unwrap_or_default();
+        step!("wrote {} ({size})", p.display());
+    }
+    Ok(())
 }
 
 /// When an A and a B record count as overlapping, shared by the overlap
@@ -352,18 +398,48 @@ fn overlap(io: Pair, overlap: Overlap, mode: Mode, sort_hits: bool) -> Result<()
     let opts = overlap.opts(mode, sort_hits, io.threads());
     let mut out = io.out()?;
     intersect(&io.a, &io.b, &mut out, &opts)?;
-    out.finish().context("writing the output")
+    io.finish(out)
 }
 
-fn run() -> Result<()> {
-    let cli = Cli::parse();
-    match cli.cmd {
+impl Cmd {
+    /// The output file, if not stdout.
+    fn output(&self) -> Option<&std::path::Path> {
+        match self {
+            Cmd::Sort { io, .. } | Cmd::Merge { io, .. } => io.output.as_deref(),
+            Cmd::Intersect { io, .. } | Cmd::Join { io, .. } | Cmd::Filter { io, .. } | Cmd::Count { io, .. } => {
+                io.output.as_deref()
+            }
+            Cmd::Parse { .. } => None,
+        }
+    }
+
+    /// For the start line: the command's name, its threads, its inputs, and
+    /// whether the data goes to stdout.
+    fn describe(&self) -> (&'static str, usize, Vec<PathBuf>, bool) {
+        let one = |io: &Io| vec![io.input().to_path_buf()];
+        let two = |io: &Pair| vec![io.a.clone(), io.b.clone()];
+        match self {
+            Cmd::Sort { io, .. } => ("sort", io.threads(), one(io), io.output.is_none()),
+            Cmd::Merge { io, .. } => ("merge", io.threads(), one(io), io.output.is_none()),
+            Cmd::Intersect { io, .. } => ("intersect", io.threads(), two(io), io.output.is_none()),
+            Cmd::Join { io, .. } => ("join", io.threads(), two(io), io.output.is_none()),
+            Cmd::Filter { io, .. } => ("filter", io.threads(), two(io), io.output.is_none()),
+            Cmd::Count { io, .. } => ("count", io.threads(), two(io), io.output.is_none()),
+            Cmd::Parse { files, threads, .. } => {
+                ("parse", threads.unwrap_or_else(mmbt::default_threads).max(1), files.clone(), true)
+            }
+        }
+    }
+}
+
+fn run(cmd: Cmd) -> Result<()> {
+    match cmd {
         Cmd::Sort { io, genome, header } => {
             let mut out = io.out()?;
             let mut o = SortOpts::default();
             (o.genome, o.header, o.threads) = (genome, header, io.threads());
             sort(io.input(), &mut out, &o)?;
-            out.finish().context("writing the output")?;
+            io.finish(out)?;
         }
         Cmd::Merge { io, distance, strand, only_strand, columns, ops, delim, prec, header } => {
             let strand = match (strand, only_strand.as_deref()) {
@@ -381,7 +457,7 @@ fn run() -> Result<()> {
             let mut o = MergeOpts::default();
             (o.distance, o.strand, o.ops, o.header, o.threads) = (distance, strand, ops, header, io.threads());
             merge(io.input(), &mut out, &o)?;
-            out.finish().context("writing the output")?;
+            io.finish(out)?;
         }
         Cmd::Intersect { io, overlap: o, whole, sort_hits } => {
             overlap(io, o, if whole { Mode::Whole } else { Mode::Part }, sort_hits)?;
@@ -425,6 +501,19 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+/// Whether `a` and `b` name the same file (or the same path, if neither
+/// exists yet).
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if a.as_os_str() == "-" || b.as_os_str() == "-" {
+        return false;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(x), Ok(y)) => x == y,
+        (Err(_), Err(_)) => a == b,
+        _ => false,
+    }
+}
+
 fn main() {
     // bedtools' syntax, typed by habit: answer with mmbt's form rather than
     // let clap misread it (`-header` would print the help and exit 0)
@@ -433,15 +522,73 @@ fn main() {
         eprintln!("mmbt: {m}");
         std::process::exit(2);
     }
-    if let Err(e) = run() {
-        // a closed pipe (`| head`) ends the output quietly
-        if e
-            .chain()
-            .any(|c| c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe))
-        {
-            std::process::exit(0);
+    let cli = Cli::parse();
+    let (command, threads, inputs, to_stdout) = cli.cmd.describe();
+    // the log file is created first, so it must not be an input (or the
+    // output): it would be emptied before it is read
+    if let Some(log) = &cli.log.file {
+        let what = if inputs.iter().any(|f| same_file(log, f)) {
+            Some("an input")
+        } else if cli.cmd.output().is_some_and(|f| same_file(log, f)) {
+            Some("the output")
+        } else {
+            None
+        };
+        if let Some(what) = what {
+            eprintln!("mmbt: error: --log {} is {what}: give the run log a file of its own", log.display());
+            std::process::exit(2);
         }
-        eprintln!("mmbt: {e:#}");
-        std::process::exit(1);
+    }
+    let run_log = mmio::log::init(
+        mmio::log::config!()
+            .command(command)
+            .level(mmio::log::Level::from_flags(cli.log.verbose, cli.log.quiet))
+            .log_file(cli.log.file.as_deref())
+            .threads(threads)
+            .data_to_stdout(to_stdout)
+            .inputs(&inputs),
+    );
+    let run_log = match run_log {
+        Ok(r) => r,
+        Err(e) => {
+            let file = cli.log.file.as_deref().map(|p| p.display().to_string()).unwrap_or_default();
+            eprintln!("mmbt: error: cannot write the run log {file}: {e}");
+            std::process::exit(1);
+        }
+    };
+    match run(cli.cmd) {
+        // the summary is printed as the guard goes
+        Ok(()) => drop(run_log),
+        // a closed pipe (`| head`) ends the output quietly
+        Err(e)
+            if e.chain().any(|c| {
+                c.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::BrokenPipe)
+            }) =>
+        {
+            run_log.exit(0)
+        }
+        Err(e) => run_log.fail(e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn the_command_line_is_consistent() {
+        // clap's own checks: unique ids and short flags, valid relations
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn the_log_file_is_not_the_input() {
+        let cli = Cli::try_parse_from(["mmbt", "sort", "x.bed", "--log", "run.log"]).expect("parses");
+        assert_eq!(cli.log.file.as_deref(), Some(std::path::Path::new("run.log")));
+        let Cmd::Sort { io, .. } = &cli.cmd else { panic!("sort") };
+        assert_eq!(io.file.as_deref(), Some(std::path::Path::new("x.bed")));
+        let cli = Cli::try_parse_from(["mmbt", "sort", "x.bed"]).expect("parses");
+        assert_eq!(cli.log.file, None);
     }
 }

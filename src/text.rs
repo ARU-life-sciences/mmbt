@@ -5,6 +5,7 @@
 
 use anyhow::{Context, Result};
 use mmft::io::input::{self, Compression};
+use mmio::log::Unit;
 use std::fs::File;
 use std::io::{self, Read};
 use std::ops::Deref;
@@ -46,6 +47,15 @@ fn is_stdin(path: Option<&Path>) -> bool {
     path.is_none_or(|p| p.as_os_str() == "-")
 }
 
+/// The size of `path` if it is a plain (uncompressed) regular file, whose
+/// bytes are then the bytes read from it: a progress total.
+pub(crate) fn plain_size(path: Option<&Path>) -> Option<u64> {
+    let p = path.filter(|_| !is_stdin(path))?;
+    let meta = std::fs::metadata(p).ok()?;
+    let plain = meta.is_file() && input::file_compression(p).ok()? == Compression::Plain;
+    plain.then_some(meta.len())
+}
+
 /// The path mmft takes: `-` for stdin.
 fn mmft_path(path: Option<&Path>) -> &Path {
     path.unwrap_or(Path::new("-"))
@@ -81,10 +91,16 @@ impl Text {
                 }
             }
         }
-        let (mut src, _) = input::open(mmft_path(path), threads)?;
+        let (src, _) = input::open(mmft_path(path), threads)?;
+        // the bytes as decompressed: the total is unknown (mmft decodes
+        // gzip from a map, so the compressed bytes cannot be counted)
+        let progress = mmio::log::progress(format!("reading {}", display_name(path)), None, Unit::Bytes);
         let mut v = Vec::new();
-        src.read_to_end(&mut v)
+        progress
+            .reader(src)
+            .read_to_end(&mut v)
             .with_context(|| format!("cannot read {}", display_name(path)))?;
+        progress.finish();
         Ok(Text::Owned(v))
     }
 
@@ -106,10 +122,11 @@ pub struct Chunks {
 
 impl Chunks {
     /// Chunks of about `size` bytes from `path` (`None` or `-` for
-    /// stdin), decompressed as [`Text::load`] does.
-    pub fn open(path: Option<&Path>, threads: usize, size: usize) -> Result<Chunks> {
+    /// stdin), decompressed as [`Text::load`] does, the bytes read added to
+    /// `progress`.
+    pub fn open(path: Option<&Path>, threads: usize, size: usize, progress: &mmio::log::Progress) -> Result<Chunks> {
         let (src, _) = input::open(mmft_path(path), threads)?;
-        Ok(Chunks::from_reader(src, size))
+        Ok(Chunks::from_reader(Box::new(progress.reader(src)), size))
     }
 
     /// Chunks of about `size` bytes from any reader.

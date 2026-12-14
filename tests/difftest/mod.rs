@@ -137,7 +137,8 @@ pub fn check(case: &Case, mmbt: &Path, bedtools: &Path, dir: &Path) -> Result<Ag
         werr.lines().next().unwrap_or(""),
         got.ok,
         got.stdout.len(),
-        gerr.lines().next().unwrap_or(""),
+        // the error, after the run log's start line and summary
+        gerr.lines().rev().find(|l| l.starts_with("mmbt: ")).or_else(|| gerr.lines().last()).unwrap_or(""),
         first_diff(&want.stdout, &got.stdout)
     ))
 }

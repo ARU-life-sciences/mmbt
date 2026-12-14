@@ -43,8 +43,10 @@ use crate::pipe::{Halt, HaltOnPanic, Pool, Slots};
 use crate::rec::{Rec, Recs, Strand};
 use crate::sort::std_sort;
 use crate::stream::{BedStream, Halted, Shared, StreamOpts};
+use crate::text::plain_size;
 use anyhow::{Result, bail};
 use mmft::io::output::Out;
+use mmio::log::{Progress, Unit, fmt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -163,6 +165,16 @@ impl Mode {
     /// coordinates of the overlap.
     fn shows_b(self) -> bool {
         !matches!(self, Mode::Whole | Mode::Any | Mode::NoHit | Mode::Count)
+    }
+
+    /// What the run log calls the work, after the command: `joining 38%`.
+    fn verb(self) -> &'static str {
+        match self {
+            Mode::Part | Mode::Whole => "intersecting",
+            Mode::Join | Mode::JoinPart | Mode::JoinBp | Mode::LeftJoin | Mode::LeftJoinBp => "joining",
+            Mode::Any | Mode::NoHit => "filtering",
+            Mode::Count => "counting",
+        }
     }
 
     /// Whether an A record with `n` hits prints anything.
@@ -454,7 +466,13 @@ pub fn intersect(a: impl AsRef<Path>, b: impl AsRef<Path>, out: &mut Out, opts: 
         }
     }
     if opts.sorted {
-        return intersect_sorted(a, b, out, opts, chroms, in_genome, (fa, fb), bopts);
+        // the bytes read of both files, against their sizes when both are
+        // plain files
+        let total = plain_size(a).zip(plain_size(b)).map(|(x, y)| x + y);
+        let progress = mmio::log::progress(opts.mode.verb(), total, Unit::Bytes);
+        let r = intersect_sorted(a, b, out, opts, chroms, in_genome, (fa, fb), bopts, &progress);
+        progress.finish();
+        return r;
     }
     let mut bbed = read_bed_at(b, &mut chroms, bopts, threads)?;
     let b_chroms = chroms.len();
@@ -524,6 +542,7 @@ pub fn intersect(a: impl AsRef<Path>, b: impl AsRef<Path>, out: &mut Out, opts: 
         *built[c].lock().unwrap_or_else(|e| e.into_inner()) = Tree::new(items);
     });
     let trees: Vec<Tree> = built.into_iter().map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect();
+    mmio::log::detail!("indexed {} records of {}", fmt::count(brecs.len() as u64), bbed.name);
 
     out.put(&head)?;
     let emit = Emit { mode, sort_hits: opts.sort_hits, null: &null };
@@ -558,11 +577,13 @@ pub fn intersect(a: impl AsRef<Path>, b: impl AsRef<Path>, out: &mut Out, opts: 
         });
     };
     let ps = pieces(abed.recs.len(), PIECE);
+    let progress = mmio::log::progress(mode.verb(), Some(abed.recs.len() as u64), Unit::Count("records"));
     par::ordered(
         ps.len(),
         threads,
         |p, buf| {
             let (lo, hi) = ps[p];
+            progress.add((hi - lo) as u64);
             let mut itoa = itoa::Buffer::new();
             let mut hits: Vec<u64> = Vec::new();
             let mut prev: Option<&Rec> = None;
@@ -598,7 +619,16 @@ pub fn intersect(a: impl AsRef<Path>, b: impl AsRef<Path>, out: &mut Out, opts: 
         },
         |b| out.put(b),
     )?;
+    progress.finish();
     Ok(())
+}
+
+/// What the streams read, for the run log (`--verbose`): B, then A, as the
+/// whole-file path reads them.
+fn log_read(streams: [&BedStream; 2]) {
+    for s in streams {
+        mmio::log::detail!("read {}: {} records", s.name, fmt::count(s.records()));
+    }
 }
 
 /// How chunks of A are printed with their hits (owned, for the threads
@@ -644,6 +674,7 @@ fn intersect_sorted(
     in_genome: usize,
     fractions: (f32, f32),
     bopts: BedOpts,
+    progress: &Progress,
 ) -> Result<()> {
     let threads = opts.threads.max(1);
     let chroms = Mutex::new(chroms);
@@ -680,8 +711,8 @@ fn intersect_sorted(
 
     if threads == 1 {
         // everything on this thread, as chunks are asked for
-        let mut sb = BedStream::here(b, &shb, &chroms, sopts(false), 1)?;
-        let mut sa = BedStream::here(a, &sha, &chroms, sopts(opts.header), 1)?;
+        let mut sb = BedStream::here(b, &shb, &chroms, sopts(false), 1, progress)?;
+        let mut sa = BedStream::here(a, &sha, &chroms, sopts(opts.header), 1, progress)?;
         let (rule, head, printer) = setup(&mut sa, &mut sb)?;
         out.put(&head)?;
         let mut buf = Vec::new();
@@ -692,7 +723,9 @@ fn intersect_sorted(
             sha.recycle(pk.a.text, pk.a.recs, pk.a.trans);
             Ok(())
         };
-        return sweep(&mut sa, &mut sb, &chroms, &sweep_opts(rule), &mut emit);
+        let r = sweep(&mut sa, &mut sb, &chroms, &sweep_opts(rule), &mut emit);
+        log_read([&sb, &sa]);
+        return r;
     }
 
     // a reader thread per file, the sweep on a thread of its own, parsing
@@ -707,8 +740,8 @@ fn intersect_sorted(
         // gzip input is decoded on threads of its own: half the budget each
         let decode = (threads / 2).max(1);
         let mut run = || -> Result<()> {
-            let mut sb = BedStream::spawn(s, &pool, b, &shb, &chroms, sopts(false), decode)?;
-            let mut sa = BedStream::spawn(s, &pool, a, &sha, &chroms, sopts(opts.header), decode)?;
+            let mut sb = BedStream::spawn(s, &pool, b, &shb, &chroms, sopts(false), decode, progress)?;
+            let mut sa = BedStream::spawn(s, &pool, a, &sha, &chroms, sopts(opts.header), decode, progress)?;
             let (rule, head, printer) = setup(&mut sa, &mut sb)?;
             out.put(&head)?;
             let (pool, outs, sha, chroms, halt) = (&pool, &outs, &sha, &chroms, &halt);
@@ -731,6 +764,7 @@ fn intersect_sorted(
                     Ok(())
                 };
                 let r = sweep(&mut sa, &mut sb, chroms, &sweep_opts(rule), &mut emit);
+                log_read([&sb, &sa]);
                 // after a failure of the sweep's own, what it handed on is
                 // still written, so that the output before the error does
                 // not depend on the threads (as with -j 1)

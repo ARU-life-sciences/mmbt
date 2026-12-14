@@ -1,0 +1,209 @@
+//! The mmbt command as a user runs it: stdout carries only the data, the
+//! run log (mmio) goes to stderr, and the exit status says how it went.
+
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_mmbt");
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// A directory of its own for each test, with `a.bed` and `b.bed`.
+fn dir(name: &str) -> PathBuf {
+    let d = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).expect("test dir");
+    std::fs::write(d.join("a.bed"), "chr1\t20\t30\tx\t5\nchr1\t0\t10\ty\t7\nchr2\t5\t9\tz\tfoo\n").expect("a.bed");
+    std::fs::write(d.join("b.bed"), "chr1\t5\t25\nchr2\t0\t6\n").expect("b.bed");
+    d
+}
+
+/// Runs mmbt in `d` with `env` (and none of the caller's MM_ settings).
+fn mmbt(d: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut c = Command::new(BIN);
+    c.args(args).current_dir(d);
+    for k in ["MM_LOG", "MM_PROGRESS", "MM_PROGRESS_EVERY", "MM_NO_PROVENANCE"] {
+        c.env_remove(k);
+    }
+    c.envs(env.iter().copied()).output().expect("run mmbt")
+}
+
+fn text(b: &[u8]) -> String {
+    String::from_utf8_lossy(b).into_owned()
+}
+
+#[test]
+fn stdout_is_only_the_data() {
+    let d = dir("stdout");
+    let want = "chr1\t0\t10\ty\t7\nchr1\t20\t30\tx\t5\nchr2\t5\t9\tz\tfoo\n";
+    for (args, env) in [
+        (vec!["sort", "a.bed"], vec![]),
+        (vec!["sort", "a.bed", "-q"], vec![]),
+        (vec!["sort", "a.bed", "--verbose", "--verbose"], vec![]),
+        (vec!["sort", "a.bed"], vec![("MM_LOG", "debug")]),
+    ] {
+        let o = mmbt(&d, &args, &env);
+        assert!(o.status.success(), "{args:?}: {}", text(&o.stderr));
+        assert_eq!(text(&o.stdout), want, "{args:?} {env:?}");
+    }
+}
+
+#[test]
+fn a_run_starts_and_ends_on_stderr() {
+    let d = dir("start");
+    let o = mmbt(&d, &["count", "a.bed", "b.bed", "-j", "2"], &[]);
+    assert!(o.status.success());
+    let err = text(&o.stderr);
+    let lines: Vec<&str> = err.lines().collect();
+    assert!(
+        lines[0].starts_with(&format!("mmbt {VERSION} count · started ")) && lines[0].ends_with(" · 2 threads · a.bed (44 B), b.bed (19 B)"),
+        "{err}"
+    );
+    assert!(lines.last().is_some_and(|l| l.starts_with("mmbt done in ") && l.contains("peak memory")), "{err}");
+}
+
+#[test]
+fn quiet_runs_print_nothing() {
+    let d = dir("quiet");
+    for (args, env) in [
+        (vec!["sort", "a.bed", "-q"], vec![]),
+        (vec!["sort", "a.bed", "--quiet"], vec![]),
+        (vec!["sort", "a.bed"], vec![("MM_LOG", "quiet")]),
+        // the flag wins over MM_LOG
+        (vec!["sort", "a.bed", "-q"], vec![("MM_LOG", "verbose")]),
+    ] {
+        let o = mmbt(&d, &args, &env);
+        assert!(o.status.success());
+        assert_eq!(text(&o.stderr), "", "{args:?} {env:?}");
+    }
+}
+
+#[test]
+fn errors_come_last_and_exit_1() {
+    let d = dir("errors");
+    for args in [vec!["count", "a.bed", "missing.bed"], vec!["count", "a.bed", "missing.bed", "-q"]] {
+        let o = mmbt(&d, &args, &[]);
+        assert_eq!(o.status.code(), Some(1));
+        let err = text(&o.stderr);
+        let lines: Vec<&str> = err.lines().collect();
+        let n = lines.len();
+        assert!(n >= 2 && lines[n - 2].starts_with("mmbt failed after "), "{args:?}: {err}");
+        assert!(lines[n - 1].starts_with("mmbt: error: cannot open missing.bed"), "{args:?}: {err}");
+    }
+    // a BED error names the file and line
+    std::fs::write(d.join("bad.bed"), "chr1\t5\t9\nchr1\tfive\t9\n").expect("bad.bed");
+    let o = mmbt(&d, &["sort", "bad.bed", "-q"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).lines().last().is_some_and(|l| l.starts_with("mmbt: error: bad.bed:2: ")), "{}", text(&o.stderr));
+}
+
+#[test]
+fn warnings_go_through_the_log() {
+    let d = dir("warn");
+    std::fs::write(d.join("s.bed"), "chr1\t0\t10\ty\t7\nchr1\t20\t30\tx\tfoo\n").expect("s.bed");
+    let o = mmbt(&d, &["merge", "s.bed", "-c", "5", "-o", "sum", "-q"], &[]);
+    assert!(o.status.success());
+    assert_eq!(text(&o.stdout), "chr1\t0\t10\t7\nchr1\t20\t30\t.\n");
+    assert_eq!(
+        text(&o.stderr),
+        "mmbt: warning: a numeric operation met the non-numeric value \"foo\" and printed . for its interval, as bedtools does\n"
+    );
+}
+
+#[test]
+fn verbose_adds_details() {
+    let d = dir("verbose");
+    let o = mmbt(&d, &["join", "a.bed", "b.bed", "--verbose"], &[]);
+    let err = text(&o.stderr);
+    for want in ["read b.bed: 2 records (19 B)", "read a.bed: 3 records (44 B)", "indexed 2 records of b.bed"] {
+        assert!(err.contains(want), "{want}: {err}");
+    }
+    // the same with --sorted, which streams
+    let o = mmbt(&d, &["sort", "a.bed", "-q", "--output", "as.bed"], &[]);
+    assert!(o.status.success());
+    for j in ["1", "3"] {
+        let o = mmbt(&d, &["join", "as.bed", "b.bed", "--sorted", "--verbose", "-j", j], &[]);
+        let err = text(&o.stderr);
+        assert!(err.contains("read b.bed: 2 records") && err.contains("read as.bed: 3 records"), "{err}");
+    }
+    // filter's -v is --invert, as bedtools' -v, not --verbose
+    let o = mmbt(&d, &["filter", "a.bed", "b.bed", "-v", "-q"], &[]);
+    assert!(o.status.success());
+    assert_eq!(text(&o.stdout), "");
+    assert_eq!(text(&o.stderr), "");
+}
+
+#[test]
+fn a_file_written_is_a_step() {
+    let d = dir("wrote");
+    let o = mmbt(&d, &["sort", "a.bed", "--output", "s.bed"], &[]);
+    assert!(o.status.success());
+    assert!(text(&o.stderr).contains("] wrote s.bed (44 B)\n"), "{}", text(&o.stderr));
+}
+
+#[test]
+fn the_log_file_has_everything() {
+    let d = dir("logfile");
+    let o = mmbt(&d, &["join", "a.bed", "b.bed", "-q", "--log", "run.log"], &[]);
+    assert!(o.status.success());
+    assert_eq!(text(&o.stderr), "");
+    let log = std::fs::read_to_string(d.join("run.log")).expect("run.log");
+    let lines: Vec<&str> = log.lines().collect();
+    assert!(lines[0].starts_with("#mm {\"tool\":\"mmbt\",\"version\":\""), "{log}");
+    assert!(log.contains("read a.bed: 3 records") && lines.last().is_some_and(|l| l.contains("mmbt done in ")), "{log}");
+    // without the provenance record
+    let o = mmbt(&d, &["join", "a.bed", "b.bed", "-q", "--log", "run2.log"], &[("MM_NO_PROVENANCE", "1")]);
+    assert!(o.status.success());
+    let log = std::fs::read_to_string(d.join("run2.log")).expect("run2.log");
+    assert!(!log.starts_with("#mm"), "{log}");
+}
+
+#[test]
+fn the_log_file_is_never_an_input_or_the_output() {
+    let d = dir("logguard");
+    let before = std::fs::read(d.join("a.bed")).expect("a.bed");
+    let o = mmbt(&d, &["sort", "a.bed", "--log", "a.bed"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(text(&o.stderr), "mmbt: error: --log a.bed is an input: give the run log a file of its own\n");
+    let o = mmbt(&d, &["count", "b.bed", "./a.bed", "--log", "a.bed"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(std::fs::read(d.join("a.bed")).expect("a.bed"), before);
+    let o = mmbt(&d, &["sort", "a.bed", "--output", "s.bed", "--log", "s.bed"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    assert_eq!(text(&o.stderr), "mmbt: error: --log s.bed is the output: give the run log a file of its own\n");
+}
+
+#[test]
+fn bedtools_lines_are_answered_before_the_log_starts() {
+    let d = dir("hint");
+    let o = mmbt(&d, &["intersect", "-a", "a.bed", "-b", "b.bed", "-wa", "-wb"], &[]);
+    assert_eq!(o.status.code(), Some(2));
+    let err = text(&o.stderr);
+    assert!(err.starts_with("mmbt: `-a`, `-b`, `-wa` and `-wb` are bedtools' syntax"), "{err}");
+    assert!(err.contains("    mmbt join a.bed b.bed\n"), "{err}");
+}
+
+#[test]
+fn a_closed_pipe_ends_the_run_quietly() {
+    let d = dir("pipe");
+    let mut big = String::new();
+    for i in 0..300_000u64 {
+        big.push_str(&format!("chr1\t{i}\t{}\n", i + 5));
+    }
+    std::fs::write(d.join("big.bed"), big).expect("big.bed");
+    let mut child = Command::new(BIN)
+        .args(["sort", "big.bed", "-q", "-j", "2"])
+        .current_dir(&d)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn");
+    let mut first = [0u8; 100];
+    child.stdout.take().expect("stdout").read_exact(&mut first).expect("some output");
+    // stdout closed after 100 bytes, as `| head -c 100` does
+    let mut err = String::new();
+    child.stderr.take().expect("stderr").read_to_string(&mut err).expect("stderr");
+    let status = child.wait().expect("wait");
+    assert!(status.success(), "{status:?}: {err}");
+    assert_eq!(err, "");
+}

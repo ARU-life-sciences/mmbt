@@ -370,8 +370,8 @@ pub fn merge(input: impl AsRef<Path>, out: &mut Out, opts: &MergeOpts) -> Result
         bads.into_inner().unwrap_or_else(|e| e.into_inner()).map(|(_, v)| v)
     };
     if let Some(v) = bad {
-        eprintln!(
-            "mmbt: warning: a numeric operation met the non-numeric value \"{}\" and printed . for its interval, as bedtools does",
+        mmio::log::warn!(
+            "a numeric operation met the non-numeric value \"{}\" and printed . for its interval, as bedtools does",
             String::from_utf8_lossy(&v)
         );
     }

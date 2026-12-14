@@ -15,6 +15,7 @@ use crate::chrom::{ChromId, Chroms};
 use crate::ops::{BedType, bed12_fault, bed12_message, line_of};
 use crate::parse::bed::{BedOpts, HeaderRule, ParseError, is_header, is_header_old, parse_chunk};
 use crate::pipe::{HaltOnPanic, Halt, Pool, Slots, lock};
+use mmio::log::Progress;
 use crate::rec::Rec;
 use crate::text::{Chunks, display_name};
 use anyhow::{Result, bail};
@@ -245,13 +246,15 @@ impl<'a> BedStream<'a> {
         chroms: &'a Mutex<Chroms>,
         opts: StreamOpts,
         threads: usize,
+        progress: &Progress,
     ) -> Result<BedStream<'a>> {
-        let src = Chunks::open(path, threads, chunk_size())?;
+        let src = Chunks::open(path, threads, chunk_size(), progress)?;
         Ok(BedStream::new(display_name(path), Src::Here(src), sh, chroms, opts))
     }
 
     /// `path`, read by a thread of its own and parsed on `pool`, up to
     /// `opts.ahead` chunks ahead.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn spawn<'s, 'p>(
         scope: &'s Scope<'s, '_>,
         pool: &'p Pool<'a>,
@@ -260,12 +263,13 @@ impl<'a> BedStream<'a> {
         chroms: &'a Mutex<Chroms>,
         opts: StreamOpts,
         threads: usize,
+        progress: &Progress,
     ) -> Result<BedStream<'a>>
     where
         'a: 's,
         'p: 's,
     {
-        let mut src = Chunks::open(path, threads, chunk_size())?;
+        let mut src = Chunks::open(path, threads, chunk_size(), progress)?;
         let name = display_name(path);
         let (bed, ahead, label) = (opts.bed, opts.ahead.max(1), name.clone());
         scope.spawn(move || {
