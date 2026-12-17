@@ -6,9 +6,10 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use mmbt::Chroms;
 use mmbt::{BedOpts, ColOps, IntersectOpts, MergeOpts, Mode, Out, SortOpts, StrandMode, StrandRule, intersect, merge, read_bed, sort};
-use mmio::log::{fmt, step};
+use mmbt::tabix::{self, IndexOpts, Preset, Query, Target};
+use mmio::log::{detail, fmt, step, warn};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What `mmbt --help` adds below the commands: the conventions, and
 /// bedtools' command lines beside mmbt's.
@@ -38,7 +39,12 @@ Each command prints what this bedtools 2.31.1 command line prints, byte for byte
     ... -c                                mmbt count A B
     -sorted, -sortout, -header            --sorted, --sort-hits, --header
     -f, -F, -r, -e, -s, -S, -g            the same
-A bedtools command line given to mmbt is answered with its mmbt form.";
+A bedtools command line given to mmbt is answered with its mmbt form.
+
+Indexes are tabix's (htslib 1.19): the same .tbi and .csi files, the same records printed:
+  tabix -p bed F [-C] [-m N] [-f]         mmbt index F [--csi] [--min-shift N] [--force]
+  tabix [-h] F REGION...                  mmbt query F REGION... [--header]
+  tabix -l F                              mmbt query F --list";
 
 #[derive(Parser)]
 #[command(
@@ -351,6 +357,78 @@ enum Cmd {
         #[command(flatten)]
         overlap: Overlap,
     },
+    /// Index a sorted, BGZF-compressed BED or GFF file, for queries by
+    /// region
+    ///
+    /// Writes FILE.tbi (FILE.csi with --csi): the index `tabix -p bed FILE`
+    /// writes (`-C`, `-m N`), the same bytes once decompressed, so tabix,
+    /// bcftools, IGV and `mmbt query` all read it. FILE must be sorted by
+    /// chromosome, then start: `mmbt sort IN --output FILE.bed.gz` writes
+    /// one. Lines that are not records are passed over, as tabix does;
+    /// `track` and `browser` lines at the top count as header lines (tabix
+    /// indexes them as records it cannot read, and its queries then fail).
+    ///
+    /// Examples: `mmbt index peaks.bed.gz`; `mmbt index genes.gff3.gz`;
+    /// `mmbt index long_chromosomes.bed.gz --csi`.
+    Index {
+        /// BGZF-compressed input (.gff.gz, .gff3.gz and .gtf.gz are read as
+        /// GFF, the rest as BED)
+        file: PathBuf,
+        /// Write a CSI index (.csi), which holds chromosomes longer than
+        /// 2^29 bases (536,870,912)
+        #[arg(short = 'C', long)]
+        csi: bool,
+        /// With --csi: log2 of the smallest bin, 10 to 30 [default: 14]
+        #[arg(short = 'm', long, value_name = "N", requires = "csi")]
+        min_shift: Option<i32>,
+        /// How to read the lines [default: from the file's name]
+        #[arg(short = 'p', long, value_enum)]
+        preset: Option<PresetArg>,
+        /// Replace an existing index
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// Threads [default: $LSB_DJOB_NUMPROC, else up to 8]
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+    },
+    /// Print the records in regions of an indexed file
+    ///
+    /// Prints what `tabix FILE REGION...` prints, byte for byte: region by
+    /// region, the records overlapping it, in file order. Regions are
+    /// 1-based and inclusive: `chr1:10,001-20,000`, `chr1:10001` (to the
+    /// end), `chr1`, `{name:with:colons}:1-100`; with none, every record.
+    /// A region tabix passes over (an unknown chromosome, an empty range)
+    /// is passed over with a warning. Uses FILE.csi, else FILE.tbi.
+    ///
+    /// Examples: `mmbt query peaks.bed.gz chr1:1-100,000 chr2`; `mmbt
+    /// query peaks.bed.gz --regions targets.bed --output hits.bed`.
+    Query {
+        /// BGZF-compressed file with an index (`mmbt index FILE`)
+        file: PathBuf,
+        /// Regions, printed in this order (a record in two regions is
+        /// printed twice)
+        #[arg(value_name = "REGION")]
+        regions: Vec<String>,
+        /// Also each line of this BED file (0-based) as a region, in its
+        /// order, before the regions given
+        #[arg(short = 'R', long = "regions", value_name = "BED")]
+        regions_file: Option<PathBuf>,
+        /// Print the header lines first (tabix -h)
+        #[arg(long)]
+        header: bool,
+        /// Print the sequence names in the index, and nothing else (tabix
+        /// -l)
+        #[arg(short = 'l', long, conflicts_with_all = ["regions", "regions_file", "header"])]
+        list: bool,
+        /// Write to this file instead of stdout (`.gz` writes BGZF)
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Threads, to inflate blocks ahead of reading: the next regions' first blocks, and more of
+        /// a long region as it is read
+        /// [default: $LSB_DJOB_NUMPROC, else up to 8]
+        #[arg(short = 'j', long)]
+        threads: Option<usize>,
+    },
     /// Parse BED files and print what was read (a check, and the parsing
     /// benchmark): file, records, chromosomes, columns, lines with leading
     /// zeros, total bases
@@ -366,6 +444,15 @@ enum Cmd {
         #[arg(short = 'j', long)]
         threads: Option<usize>,
     },
+}
+
+/// How `mmbt index` reads lines.
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum PresetArg {
+    /// BED, bedGraph: 0-based, columns 1, 2 and 3 (tabix -p bed)
+    Bed,
+    /// GFF3, GTF: 1-based, columns 1, 4 and 5 (tabix -p gff)
+    Gff,
 }
 
 /// A distance: an integer, optionally negative, with an optional k, m or
@@ -409,7 +496,8 @@ impl Cmd {
             Cmd::Intersect { io, .. } | Cmd::Join { io, .. } | Cmd::Filter { io, .. } | Cmd::Count { io, .. } => {
                 io.output.as_deref()
             }
-            Cmd::Parse { .. } => None,
+            Cmd::Query { output, .. } => output.as_deref(),
+            Cmd::Index { .. } | Cmd::Parse { .. } => None,
         }
     }
 
@@ -425,6 +513,12 @@ impl Cmd {
             Cmd::Join { io, .. } => ("join", io.threads(), two(io), io.output.is_none()),
             Cmd::Filter { io, .. } => ("filter", io.threads(), two(io), io.output.is_none()),
             Cmd::Count { io, .. } => ("count", io.threads(), two(io), io.output.is_none()),
+            Cmd::Index { file, threads, .. } => {
+                ("index", threads.unwrap_or_else(mmbt::default_threads).max(1), vec![file.clone()], false)
+            }
+            Cmd::Query { file, output, threads, .. } => {
+                ("query", threads.unwrap_or_else(mmbt::default_threads).max(1), vec![file.clone()], output.is_none())
+            }
             Cmd::Parse { files, threads, .. } => {
                 ("parse", threads.unwrap_or_else(mmbt::default_threads).max(1), files.clone(), true)
             }
@@ -476,6 +570,18 @@ fn run(cmd: Cmd) -> Result<()> {
             overlap(io, o, if invert { Mode::NoHit } else { Mode::Any }, false)?;
         }
         Cmd::Count { io, overlap: o } => overlap(io, o, Mode::Count, false)?,
+        Cmd::Index { file, csi, min_shift, preset, force, threads } => {
+            index(&file, csi, min_shift, preset, force, threads.unwrap_or_else(mmbt::default_threads).max(1))?
+        }
+        Cmd::Query { file, regions, regions_file, header, list, output, threads } => query(
+            &file,
+            &regions,
+            regions_file.as_deref(),
+            header,
+            list,
+            output.as_deref(),
+            threads.unwrap_or_else(mmbt::default_threads).max(1),
+        )?,
         Cmd::Parse { files, strand, threads } => {
             let threads = threads.unwrap_or_else(mmbt::default_threads).max(1);
             let mut out = std::io::BufWriter::new(std::io::stdout().lock());
@@ -499,6 +605,125 @@ fn run(cmd: Cmd) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// `mmbt index`.
+fn index(file: &Path, csi: bool, min_shift: Option<i32>, preset: Option<PresetArg>, force: bool, threads: usize) -> Result<()> {
+    let preset = match preset {
+        Some(PresetArg::Bed) => Preset::Bed,
+        Some(PresetArg::Gff) => Preset::Gff,
+        None => Preset::from_name(file),
+    };
+    let mut o = IndexOpts::new(preset);
+    o.threads = threads;
+    if csi {
+        o.format = tabix::Format::Csi;
+        o.min_shift = min_shift.unwrap_or(14);
+    }
+    let out = PathBuf::from(format!("{}{}", file.display(), o.format.ext()));
+    if !force && out.exists() {
+        bail!("{} already exists: give --force to replace it", out.display());
+    }
+    let total = std::fs::metadata(file).ok().map(|m| m.len());
+    let progress = mmio::log::progress("indexing", total, mmio::log::Unit::Bytes);
+    let (index, s) = tabix::build(file, &o, &progress)?;
+    progress.finish();
+    let kind = if preset == Preset::Gff { "GFF" } else { "BED" };
+    detail!(
+        "read {} lines: {} {kind} records on {} sequences, {} header and comment lines",
+        fmt::count(s.lines),
+        fmt::count(s.records),
+        index.names.len(),
+        fmt::count(s.comments)
+    );
+    if s.skipped > 0 {
+        warn!(
+            "passed over {} lines that are not {kind} records (the first is line {}), as tabix does; queries pass over them too",
+            fmt::count(s.skipped),
+            s.first_skipped.unwrap_or(0)
+        );
+    }
+    if s.low > 0 {
+        warn!(
+            "{} records begin at 0 or less in a 1-based column, and were read as beginning at 1, as tabix does (is this BED? then give --preset bed)",
+            fmt::count(s.low)
+        );
+    }
+    index.write(&out, threads)?;
+    let size = std::fs::metadata(&out).map(|m| fmt::bytes(m.len())).unwrap_or_default();
+    step!("wrote {} ({size})", out.display());
+    Ok(())
+}
+
+/// `mmbt query`.
+fn query(
+    file: &Path,
+    regions: &[String],
+    regions_file: Option<&Path>,
+    header: bool,
+    list: bool,
+    output: Option<&Path>,
+    threads: usize,
+) -> Result<()> {
+    let (index, _) = tabix::open_index(file)?;
+    let mut out = Out::open(output.unwrap_or(Path::new("-")), 1)?;
+    if list {
+        for n in &index.names {
+            out.write_all(n)?;
+            out.write_all(b"\n")?;
+        }
+        return finish(out, output);
+    }
+    let what = file.display().to_string();
+    let f = std::fs::File::open(file).with_context(|| format!("cannot open {what}"))?;
+    // SAFETY: read-only; a file changed while it is read gives wrong bytes
+    let data = unsafe { memmap2::Mmap::map(&f) }.with_context(|| format!("cannot read {what}"))?;
+    let mut q = Query::over_map(&data, &index, &what);
+    q.set_threads(threads);
+    if header {
+        q.header(&mut out)?;
+    }
+    let mut targets = Vec::new();
+    if let Some(r) = regions_file {
+        let mut chroms = Chroms::new();
+        let bed = read_bed(r, &mut chroms, BedOpts::default(), threads)?;
+        let mut unknown = std::collections::BTreeSet::new();
+        for rec in bed.recs.iter() {
+            let name = chroms.name(rec.chrom);
+            match index.id(name) {
+                Some(t) => targets.push(Target::Range(t, rec.start as i64, rec.end as i64)),
+                None => {
+                    unknown.insert(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+        if !unknown.is_empty() {
+            let list: Vec<_> = unknown.into_iter().collect();
+            warn!("{}: no records on {} (not in the index)", r.display(), list.join(", "));
+        }
+    }
+    for r in regions {
+        match q.target(r) {
+            Ok(t) => targets.push(t),
+            Err(why) => warn!("region {r}: {why}; passed over, as tabix does"),
+        }
+    }
+    if regions.is_empty() && regions_file.is_none() {
+        targets.push(Target::All);
+    }
+    let printed = q.run(&targets, &mut out)?;
+    if q.skipped > 0 {
+        warn!(
+            "passed over {} lines that are not records in the parts of {what} read (tabix would stop with an error at the first)",
+            fmt::count(q.skipped)
+        );
+    }
+    detail!("printed {} records", fmt::count(printed));
+    drop(q);
+    // the process ends next: freeing every bin's chunk list one by one took
+    // an eighth of the time of a one-region query
+    std::mem::forget(index);
+    finish(out, output)
 }
 
 /// Whether `a` and `b` name the same file (or the same path, if neither

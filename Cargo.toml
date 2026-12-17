@@ -1,6 +1,6 @@
 [package]
 name = "mmbt"
-version = "0.2.0"
+version = "0.3.0"
 authors = ["Max Brown <max.carter-brown@aru.ac.uk>"]
 edition = "2024"
 rust-version = "1.88"
@@ -18,10 +18,12 @@ include = ["/src", "/tests", "/examples", "/build.rs", "/Cargo.toml", "/Cargo.lo
 anyhow = "1.0.94"
 clap = { version = "4.5.23", features = ["derive", "cargo", "wrap_help"], optional = true }
 itoa = "1.0"
+# BGZF blocks for tabix/CSI indexes (1.27 does not build with MSVC)
+libdeflater = "~1.26"
 memchr = "2.7"
 memmap2 = "0.9"
 # decompression (plain, gzip, BGZF, zstd; sniffed) and the buffered/BGZF writer
-mmft = { version = "0.7.1", default-features = false }
+mmft = { version = "0.8.0", default-features = false }
 # the run log on stderr (start line, progress, summary with CPU and peak
 # memory), shared by the mm* tools; the library only adds details and progress
 mm-io = "0.2"
@@ -64,7 +66,12 @@ ci = "github"
 # The installers to generate for each app
 installers = []
 # Target platforms to build apps for (Rust target-triple syntax)
-targets = ["x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"]
+
+# macOS ARM on the runner CI tests on (0.1.0's macos-15 build waited for a
+# runner that never came)
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-latest"
 
 # release speed, but panics unwind (so the fuzzers can catch and count
 # them) and overflow checks and debug assertions are on

@@ -66,6 +66,7 @@ mod scan;
 #[doc(hidden)]
 pub mod sort;
 mod stream;
+pub mod tabix;
 
 pub use chrom::{ChromId, Chroms};
 pub use genome::read_genome;

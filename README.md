@@ -10,9 +10,8 @@ cargo install mmbt    # the mmbt command
 cargo add mmbt        # the library
 ```
 
-Binaries for Linux (x86_64), macOS (Intel) and Windows are attached to each
-[GitHub release](https://github.com/ARU-life-sciences/mmbt/releases). On Apple Silicon, use
-`cargo install mmbt` for a native build (the Intel binary also runs, through Rosetta).
+Binaries for Linux (x86_64), macOS (Apple Silicon and Intel) and Windows are attached to each
+[GitHub release](https://github.com/ARU-life-sciences/mmbt/releases).
 
 ## Command line
 
@@ -28,6 +27,13 @@ Binaries for Linux (x86_64), macOS (Intel) and Windows are attached to each
 | `mmbt join A B --keep-unmatched [--bp]` | `... -loj` (`-wao`) |
 | `mmbt filter A B [--invert]` | `... -u` (`-v`) |
 | `mmbt count A B` | `... -c` |
+
+| mmbt | does what this tabix (htslib 1.19) command does |
+|---|---|
+| `mmbt index F [--csi] [--min-shift N]` | `tabix -p bed F [-C] [-m N]` (`-p gff` for `.gff`, `.gff3`, `.gtf` names) |
+| `mmbt query F REGION...` | `tabix F REGION...` |
+| `mmbt query F --header REGION...` | `tabix -h F REGION...` |
+| `mmbt query F --list` | `tabix -l F` |
 
 The overlap commands (`intersect`, `join`, `filter`, `count`) all take `-f`, `-F`, `-r`, `-e`,
 `-s` and `-S` as bedtools does, `--sorted` for `-sorted`, `--sort-hits` for `-sortout`, `--header`
@@ -61,6 +67,17 @@ for `-header`, and `-g` for a genome file. `mmbt COMMAND --help` gives the optio
       mmbt join a.bed b.bed --sorted
   ```
 
+`mmbt index` writes the index tabix writes: the same bytes once decompressed, so tabix, bcftools,
+IGV and other htslib tools read it, and `mmbt query` reads tabix's. `mmbt query` prints what tabix
+prints, region by region, byte for byte. `--regions targets.bed` takes each line of a BED file as
+a region. With `-j`, indexing inflates and parses blocks on several threads, and a query inflates
+blocks ahead of reading on them; the output is the same at any thread count. mmbt differs from
+tabix in three places, each where tabix goes wrong: `track` and `browser` lines at the top of a
+BED file are header lines (tabix indexes them as records it cannot read, and its queries that
+reach them fail); a query passes over lines that are not records (tabix stops with an error); and
+the region `.` always starts from the first record. A file to index must
+be BGZF-compressed and sorted: `mmbt sort IN --output OUT.bed.gz` writes one.
+
 Without `--sorted`, B is held in memory, indexed as bedtools indexes it, and the hits of each A
 record come in bedtools' (bin) order; `--sort-hits` orders them by position, as `-sortout` does.
 With `--sorted`, both files are read as streams and swept through together, as bedtools' `-sorted`
@@ -90,6 +107,20 @@ low-complexity intervals of a 14.1 Gb plant assembly. Details, memory and more r
 
 With `--sorted`, mmbt needed 5-24 MB on one thread where bedtools needed 13-134 MB.
 
+Against tabix (htslib 1.19), on the same files (synth compressed as BGZF; dust as CSI, since its
+chromosomes are longer than a `.tbi` holds), mean of 5 runs, every output byte-identical:
+
+| task | tabix | mmbt, 1 thread | mmbt, 6 threads |
+|---|---|---|---|
+| `index` synth | 2.11 s | 1.57 s | 0.55 s |
+| `index --csi` dust | 7.58 s | 2.32 s | 1.04 s |
+| `query` synth, 1,000 regions of 10 kb | 0.161 s | 0.150 s | 0.070 s |
+| `query` synth, one chromosome | 0.111 s | 0.077 s | 0.053 s |
+| `query` synth, everything (`.`) | 2.16 s | 1.40 s | 0.88 s |
+
+Indexing on one thread needed 24 MB (synth) and 74 MB (dust), tabix 28 and 78 MB. Results:
+`benches/results/tabix.2026-12-16.tsv`.
+
 ## Library
 
 Each command is a function writing what the bedtools command line prints:
@@ -105,7 +136,8 @@ intersect("a.bed", "b.bed", &mut out, &opts)?;
 out.finish()?;
 ```
 
-`sort` and `merge` work the same way, with `SortOpts` and `MergeOpts`. The BED parser is
+`sort` and `merge` work the same way, with `SortOpts` and `MergeOpts`; `mmbt::tabix` builds and
+reads tabix and CSI indexes and queries a file by region. The BED parser is
 available on its own (`mmbt::parse::bed`, `mmbt::read_bed`): records hold their interval,
 chromosome id and where their line is, so nothing is copied. For the library alone, depend on it
 with `default-features = false`.
@@ -120,6 +152,12 @@ differently ordered files. `cargo test` runs 300 cases per command and the fixed
 and over two million for the other commands. Each difference they found was fixed and became a fixed
 case, and the last runs found none. DESIGN.md records how each behaviour of bedtools was found and
 matched, and every place mmbt differs on purpose.
+
+`index` and `query` are compared with tabix (htslib 1.19) the same way (`tests/tabix.rs`, 300
+cases; `MMBT_TABIX` names tabix): random BGZF files with blocks of every size, empty blocks,
+records on window and block boundaries, zero-length and very long records, octal and hex numbers,
+comments, CRLF, GFF and CSI. The two index files must be the same bytes once decompressed, each
+must read back unchanged, and queries with either index must print what tabix prints.
 
 ## Not yet
 

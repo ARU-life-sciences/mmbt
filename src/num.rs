@@ -76,19 +76,43 @@ fn word_ending_at(text: &[u8], end: usize, n: usize) -> u64 {
     (w & keep) | (ZEROS & !keep)
 }
 
+/// The eight bytes of `text` from `start` (`start + 8 <= text.len()`), as
+/// a little-endian word, the first `n` (an `n`-byte field, 1..=8) moved to
+/// the top and the rest replaced by '0': the word [`word_ending_at`] gives.
+#[inline(always)]
+fn word_starting_at(text: &[u8], start: usize, n: usize) -> u64 {
+    let w = u64::from_le_bytes(text[start..start + 8].try_into().expect("eight bytes"));
+    // n is 1..=8, so the shift is 0..=56
+    let pad = 8 * (8 - n as u32);
+    (w << pad) | (ZEROS & !(!0u64 << pad))
+}
+
 /// [`parse_coord`] of `text[a..b]`, reading whole words from `text` around
-/// the field instead of copying it, where the text allows.
+/// the field instead of copying it, where the text allows (the words
+/// ending at the field's end, else those starting at its start).
 #[inline(always)]
 pub fn parse_coord_in(text: &[u8], a: usize, b: usize) -> Option<u64> {
     let n = b - a;
-    if (1..=8).contains(&n) && b >= 8 {
-        let v = word_ending_at(text, b, n);
-        return all_digits(v).then(|| eight(v));
-    }
-    if (9..=16).contains(&n) && b >= 16 {
-        let lo = u64::from_le_bytes(text[b - 8..b].try_into().expect("eight bytes"));
-        let hi = word_ending_at(text, b - 8, n - 8);
-        return (all_digits(hi) & all_digits(lo)).then(|| eight(hi) * 100_000_000 + eight(lo));
+    if (1..=8).contains(&n) {
+        if b >= 8 {
+            let v = word_ending_at(text, b, n);
+            return all_digits(v).then(|| eight(v));
+        }
+        if a + 8 <= text.len() {
+            let v = word_starting_at(text, a, n);
+            return all_digits(v).then(|| eight(v));
+        }
+    } else if (9..=16).contains(&n) {
+        if b >= 16 {
+            let lo = u64::from_le_bytes(text[b - 8..b].try_into().expect("eight bytes"));
+            let hi = word_ending_at(text, b - 8, n - 8);
+            return (all_digits(hi) & all_digits(lo)).then(|| eight(hi) * 100_000_000 + eight(lo));
+        }
+        if a + 16 <= text.len() {
+            let hi = word_starting_at(text, a, n - 8);
+            let lo = u64::from_le_bytes(text[a + n - 8..a + n].try_into().expect("eight bytes"));
+            return (all_digits(hi) & all_digits(lo)).then(|| eight(hi) * 100_000_000 + eight(lo));
+        }
     }
     parse_coord(&text[a..b])
 }
@@ -263,7 +287,7 @@ mod tests {
     #[test]
     fn in_text_matches_naive_at_every_offset() {
         // fields at every position of a text, so that words reach back
-        // over other bytes (and over the start of the text)
+        // over other bytes (and to the start of the text)
         let mut r = Rng(11);
         for _ in 0..20_000 {
             let n = 1 + (r.next() % 20) as usize;
@@ -275,7 +299,10 @@ mod tests {
                 _ => b'0' + (r.next() % 10) as u8,
             }));
             let b = t.len();
-            t.extend_from_slice(b"\t123");
+            // and bytes after it, so that words also reach forward over
+            // them (and up to the end of the text)
+            let post = (r.next() % 20) as usize;
+            t.extend((0..post).map(|_| [b'\t', b'9', b'x', 0xff][(r.next() % 4) as usize]));
             assert_eq!(parse_coord_in(&t, a, b), naive(&t[a..b]), "{:?}", &t[a..b]);
         }
     }

@@ -255,16 +255,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "bae336933c20c187189c3236e42646b3ba224e36b144144b6045466fcde2cebf"
 dependencies = [
  "libc",
+ "libdeflater",
  "xxhash-rust",
 ]
 
 [[package]]
 name = "mmbt"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
  "itoa",
+ "libdeflater",
  "memchr",
  "memmap2",
  "mm-io",
@@ -273,9 +275,9 @@ dependencies = [
 
 [[package]]
 name = "mmft"
-version = "0.7.1"
+version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e223b194778e91bff0745dcd6aa09a5b85876b845726145c6a0ac7ed9c3f36bb"
+checksum = "9966cee818368311cf8aab5c95954cdada19eed3b78271d1f74e777dd1ed5c4b"
 dependencies = [
  "anyhow",
  "flate2",
@@ -283,6 +285,7 @@ dependencies = [
  "libdeflater",
  "memchr",
  "memmap2",
+ "mm-io",
  "zstd",
 ]
 

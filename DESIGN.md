@@ -447,6 +447,100 @@ while its records start before A's end.
   long B record would hold more than a few chunks back, the lines of cached records are copied
   out and the chunks freed), and the output in flight. With `-j 1` it all runs on one thread.
 
+## index and query: how they match tabix (htslib 1.19)
+
+`src/tabix/` ports htslib 1.19 function by function, from its sources (tbx.c, hts.c, bgzf.c,
+khash.h), and every behaviour below was checked against the tabix 1.19 binary.
+
+- **Which lines are records** (`parse.rs`, `tbx_parse1`): columns split on tabs, and a NUL also
+  ends a column. Numbers are read with C's `strtoll(s, NULL, 0)`, so leading spaces (even across
+  a tab), signs, octal (`010` is 8) and hex (`0x10`) count, and reading stops at the first other
+  byte. A line that does not parse is passed over when indexing. Header lines are the first
+  `skip` lines and those starting with the comment character; with the BED preset mmbt also takes
+  `track` and `browser` lines before the first record as header lines (below). A trailing `\r` is
+  dropped, as `bgzf_getline` does.
+- **Offsets** (`bgzf.rs`): `bgzf_tell` after a line that ends with the last byte of a block is the
+  next block's start (offset 0), which may be an empty block; reading passes over empty blocks;
+  after a seek the offset in the block is kept until the block is read. The builder computes the
+  tells from the block table rather than reading through a cursor, so its workers can inflate
+  blocks in parallel.
+- **Bins** (`build.rs`, `hts_idx_push` / `hts_idx_finish`): range checks (2^29 for a `.tbi`), the
+  error cases (a sequence coming back, records out of order, an end before its begin), the linear
+  index, the pseudo-bin, `update_loff`, and `compress_binning`, which merges bins spanning under 64
+  kb of compressed data into their parents. Bins are written in the order of htslib's hash table,
+  so `khash.rs` is a port of khash for u32 keys (same sizes, probing, resizing and deletion), and
+  `compress_binning` visits the buckets in htslib's order, which decides which chunks end sorted.
+  A CSI index of a BED or GFF file gets enough levels for 100 Gb sequences, as tabix's does.
+- **Reading an index** (`index.rs`, `idx_read_core`): a `.tbi`'s linear index is filled as htslib
+  fills it (zeros after the first entry that is not zero, then unset entries from the right), and
+  each bin's `loff` is set from it. FILE.csi is looked for before FILE.tbi.
+- **Queries** (`query.rs`, `hts_itr_query` / `hts_itr_next`; `region.rs`, `hts_parse_region`):
+  the smallest offset from the bins left of the region and the linear index, the largest from the
+  first bin to its right, the bins overlapping the region (both of htslib's ways to list them),
+  then the chunks sorted, nested ones dropped, overlaps trimmed and chunks meeting in a block
+  joined. Reading stops at the first record past the region or on another sequence. Region strings
+  take `{name}` quoting, a whole name containing a colon (an error if ambiguous), commas, k/M/G,
+  decimals and exponents, `chr:-100` (1-100), `chr:100-` (to the end), `chr:0-10` (from 1), a
+  trailing comma. Lines are printed as tabix's `puts` prints them: up to a NUL, then a newline.
+  `--header` prints the leading lines starting with the comment character (and, for BED, `track`
+  and `browser` lines).
+
+Where mmbt differs from tabix, on purpose:
+
+- `track` and `browser` lines at the top of a BED file are header lines. tabix takes them for
+  records it cannot parse, so its first chunk starts before them, and every query reaching them
+  fails ("Failed to parse TBX_GENERIC, was wrong -p [type] used?", exit 1). The index of such a
+  file differs from tabix's (the first record's offset), and tabix reads it and queries it fine.
+- A query passes over lines in the chunks it reads that are not records, and warns with their
+  count; tabix stops with an error at the first.
+- The region `.` always starts at the first record. tabix seeks there only when that offset is
+  not 0, so after another region it carries on from where that region stopped.
+- A region tabix cannot use (an unknown sequence, an empty or malformed range) is passed over
+  with a warning; stdout is the same as tabix's.
+- Without `--preset`, files named `.gff`, `.gff3` or `.gtf` (also `.gz`, `.bgz`) are read as GFF
+  and everything else as BED; tabix reads unknown names as GFF.
+- `--regions FILE` takes a BED file, each line a region in file order; it is not `tabix -R`.
+- `mmbt index` refuses a file that is plain gzip, not BGZF, and says how to make one.
+
+Speed and memory.
+
+- Indexing: blocks are inflated and lines parsed (`parse1`) on worker threads, 32 blocks a job
+  (`par::ordered`; a worker inflates into its job's buffer, sized exactly, and appends a table of
+  parsed lines); the main thread does what depends on order (line numbers, header rules, bins).
+  The index is streamed into a BGZF writer on all threads (its compressed bytes need not match
+  tabix's). Columns of plain digits are read eight at a time (`num::parse_coord_in`, which reads
+  the words before a field or, near the start of a line, those after it); anything else goes
+  through the `strtoll` port.
+- One sequence at a time: htslib keeps every sequence's hash table of bins until the end, then
+  fills the linear index, sets each bin's `loff` and merges small bins. A sorted file never
+  returns to a sequence, so mmbt does those steps for a sequence as soon as the records move on
+  to the next one, and frees its table; `loff` is set then, so the table's values are only the
+  chunk lists. On 4M dust intervals (CSI) peak memory went from 41 to 32 MB on one thread (tabix
+  26 MB); on 1M BED lines from 35 to 25 MB (tabix 25 MB).
+- Merging small bins: htslib looks each parent up in its hash table, whose deleted slots make
+  lookups walk far once most bins have been merged (dense short intervals, deep CSI). mmbt takes
+  the bins out in the table's order once (merging inserts nothing, so that order is fixed) and
+  merges over that list with a map for parents: the same result, in the same order. On 4M dust
+  intervals (CSI) this took the build from 3.57 s to 1.03 s on one thread (tabix 2.73 s).
+- Queries: the cursor keeps inflated blocks (10 MB, used longest ago dropped first, as much as
+  tabix keeps). A sequence's bins are built from the index only when a query first needs them
+  (`Ref` is lazy; reading checks the whole index): a query of one region went from 185M to 82M
+  instructions and 4,860 to 1,790 page faults. With `-j`, the first block of each chunk of the
+  next regions (up to 64 blocks) is inflated on all threads before they are read; where reading
+  goes on past the blocks held, the cursor inflates the next ones together, one block at first,
+  then twice as many each time, up to the chunk's end. A chunk can end far beyond where its
+  region's records stop (with 10M lines, a 10 kb region's chunks lie in 8 Mb bins, about 18
+  blocks long), so inflating whole chunks ahead did seven times the work and was slower on six
+  threads than on one. Reading stays on one thread and in order, so the output is the same at any
+  thread count (the differential test queries on 1 and 3).
+- Memory: inputs are mapped, and the pages read are given back as reading goes (MADV_DONTNEED on
+  the shared, read-only map, which re-reads the file if touched again): after each indexing job
+  and every 16 MB of the block scan; in a query, the span of the blocks inflated (by the cursor
+  or ahead of it) each time they add up to 4 MB, as inflated blocks need their pages no more.
+  Without it, indexing a 130 MB file peaked at 164 MB on one thread, the whole file counted as
+  resident (as LSF counts it); a first version that gave pages back only for blocks the cursor
+  inflated itself held 155 MB when reading all of that file on six threads.
+
 ## Command line
 
 Positional inputs, one command per output mode, and the same flags everywhere.
@@ -672,6 +766,23 @@ per read, one ticker thread waking twice a second, a start line and a summary. P
 same (count --sorted on gzip, -j 6, 5 runs each: 51-58 MB main, 48-55 MB log). Results:
 `benches/results/log_vs_main*.2026-12-14.tsv`.
 
+### index and query against tabix 1.19 (2026-12-16)
+
+benches/tabix.sh in bq job 729021 (node-14-12, 6 cores, load average about 150), 5 runs after a
+warm-up: synth (10M BED6 lines, 130 MB BGZF from `mmbt sort`), the dust intervals of dmAdoAnnu1
+(94 MB BGZF from bgzip; CSI only) and 1,000 random 10 kb regions. Every output identical to
+tabix's (indexes compared decompressed). Indexing: synth TBI 2.11 s tabix, 1.57 s mmbt on one
+thread, 0.55 s on six (CSI 2.19 / 1.59 / 0.58 s); dust CSI 7.58 / 2.32 / 1.04 s. Peak memory on
+one thread 24 MB (tabix 28) for synth and 74 MB (78) for dust; on six, 66 and 112 MB. Queries:
+1,000 regions 0.161 / 0.150 / 0.070 s; chr1 0.111 / 0.077 / 0.053 s; everything 2.16 / 1.40 /
+0.88 s; one dust sequence 0.377 / 0.226 / 0.200 s. Queries peak at 19-31 MB on one thread
+(tabix 16 MB; dust 48 MB, tabix 69). An earlier run that day (job 720793) found what this one
+fixed: 1,000 regions slower on six threads than on one (0.199 against 0.149 s) when whole chunks
+were inflated ahead; 155 MB for reading all of synth on six threads, when pages went back only
+for blocks the cursor inflated itself; indexing peaks of 45 MB (synth) and 115 MB (dust) on one
+thread before sequences were finished one at a time. Results:
+`benches/results/tabix.2026-12-16.tsv`.
+
 ## Testing
 
 What exists (`cargo test`, 51 unit tests plus doctests; `examples/fuzz_parse.rs`):
@@ -788,5 +899,5 @@ Still to come, as the brief says, with the `testing` skill:
 4. A benchmark job against bedtools and bedder; settle the tree vs AIList and the u32
    experiment.
 5. The other v0.1 commands, one by one, each with its differential tests.
-6. v0.2: the irx × dust overlap summary, provenance, and Parquet. Tabix comes from the user's
-   separate work.
+6. v0.2: the irx × dust overlap summary, provenance, and Parquet. **Done 2026-12-16 (branch
+   `tabix`):** `index` and `query`, tabix and CSI as htslib 1.19 (section above).

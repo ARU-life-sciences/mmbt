@@ -207,3 +207,72 @@ fn a_closed_pipe_ends_the_run_quietly() {
     assert!(status.success(), "{status:?}: {err}");
     assert_eq!(err, "");
 }
+
+#[test]
+fn index_then_query() {
+    let d = dir("tabix");
+    assert!(mmbt(&d, &["sort", "a.bed", "--output", "a.bed.gz"], &[]).status.success());
+    let o = mmbt(&d, &["index", "a.bed.gz"], &[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("wrote a.bed.gz.tbi"), "{}", text(&o.stderr));
+    assert!(d.join("a.bed.gz.tbi").exists());
+    // an index is not replaced unless asked
+    let o = mmbt(&d, &["index", "a.bed.gz"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("--force"), "{}", text(&o.stderr));
+    assert!(mmbt(&d, &["index", "a.bed.gz", "--force", "--csi"], &[]).status.success());
+    assert!(d.join("a.bed.gz.csi").exists());
+
+    let o = mmbt(&d, &["query", "a.bed.gz", "chr1:1-15", "chr2"], &[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), "chr1\t0\t10\ty\t7\nchr2\t5\t9\tz\tfoo\n");
+    // b.bed's lines as regions, in its order: chr1 5-25, chr2 0-6
+    let o = mmbt(&d, &["query", "a.bed.gz", "--regions", "b.bed"], &[]);
+    assert_eq!(text(&o.stdout), "chr1\t0\t10\ty\t7\nchr1\t20\t30\tx\t5\nchr2\t5\t9\tz\tfoo\n");
+    let o = mmbt(&d, &["query", "a.bed.gz", "--list"], &[]);
+    assert_eq!(text(&o.stdout), "chr1\nchr2\n");
+    // a region tabix passes over is passed over, with a warning
+    let o = mmbt(&d, &["query", "a.bed.gz", "chr3:1-10", "chr1:21"], &[]);
+    assert!(o.status.success());
+    assert_eq!(text(&o.stdout), "chr1\t20\t30\tx\t5\n");
+    assert!(text(&o.stderr).contains("chr3 is not in the index"), "{}", text(&o.stderr));
+}
+
+#[test]
+fn index_and_query_say_what_is_missing() {
+    let d = dir("tabix_errors");
+    // not BGZF: says how to make it
+    let o = mmbt(&d, &["index", "a.bed"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("mmbt sort"), "{}", text(&o.stderr));
+    // not sorted: says how to sort it
+    std::fs::write(d.join("u.bed.gz"), bgzf(b"chr1\t50\t60\nchr1\t5\t9\n")).unwrap();
+    let o = mmbt(&d, &["index", "u.bed.gz"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("not sorted"), "{}", text(&o.stderr));
+    assert!(text(&o.stderr).contains("mmbt sort"), "{}", text(&o.stderr));
+    assert!(!d.join("u.bed.gz.tbi").exists());
+    // no index: says how to make one
+    assert!(mmbt(&d, &["sort", "a.bed", "--output", "a.bed.gz"], &[]).status.success());
+    let o = mmbt(&d, &["query", "a.bed.gz", "chr1"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("mmbt index a.bed.gz"), "{}", text(&o.stderr));
+}
+
+/// `data` as one BGZF block and the end-of-file block.
+fn bgzf(data: &[u8]) -> Vec<u8> {
+    let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());
+    let mut out = Vec::new();
+    for p in [data, b""] {
+        let mut z = vec![0u8; c.deflate_compress_bound(p.len())];
+        let n = c.deflate_compress(p, &mut z).unwrap();
+        out.extend_from_slice(&[31, 139, 8, 4, 0, 0, 0, 0, 0, 255, 6, 0, b'B', b'C', 2, 0]);
+        out.extend_from_slice(&((n + 25) as u16).to_le_bytes());
+        out.extend_from_slice(&z[..n]);
+        let mut crc = libdeflater::Crc::new();
+        crc.update(p);
+        out.extend_from_slice(&crc.sum().to_le_bytes());
+        out.extend_from_slice(&(p.len() as u32).to_le_bytes());
+    }
+    out
+}

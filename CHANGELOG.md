@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.3.0 (Athroostachys)
+
+- `mmbt index` and `mmbt query`: tabix (`.tbi`) and CSI (`.csi`) indexes of BGZF-compressed BED
+  and GFF files, and queries by region. The index is the one tabix (htslib 1.19) writes, the same
+  bytes once decompressed; a query prints what `tabix FILE REGION...` prints. Three differences,
+  where tabix goes wrong: leading `track` and `browser` lines are header lines; a query passes
+  over lines that are not records; the region `.` always starts at the first record. Faster
+  than tabix on one thread, and `-j` uses more: on a 10M-line BED, indexing takes 1.57 s on one
+  thread and 0.55 s on six (tabix 2.11 s); on the dust intervals of a 14.1 Gb assembly (CSI),
+  2.32 s and 1.04 s (tabix 7.58 s); 1,000 regions 0.150 s and 0.070 s (tabix 0.161 s); the whole
+  file 1.40 s and 0.88 s (tabix 2.16 s). Indexing peaks at less memory than tabix on one thread.
+  Results: `benches/results/tabix.2026-12-16.tsv`.
+- The library has them as `mmbt::tabix`.
+- mmft 0.8.0.
+- Release binaries for macOS on Apple Silicon again (built on `macos-latest`).
+
 ## 0.2.0 (Anthephora)
 
 Output on stdout is unchanged, byte for byte. stderr now carries a run log,
