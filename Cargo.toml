@@ -23,7 +23,7 @@ libdeflater = "~1.26"
 memchr = "2.7"
 memmap2 = "0.9"
 # decompression (plain, gzip, BGZF, zstd; sniffed) and the buffered/BGZF writer
-mmft = { version = "0.8.0", default-features = false }
+mmft = { version = "0.9.0", default-features = false }
 # the run log on stderr (start line, progress, summary with CPU and peak
 # memory), shared by the mm* tools; the library only adds details and progress
 mm-io = "0.2"
