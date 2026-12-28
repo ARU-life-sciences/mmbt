@@ -1,9 +1,9 @@
 # mmbt
 
 mmbt is a command-line tool and Rust library that sorts, merges and intersects intervals in BED
-files as bedtools 2.31.1 does, and indexes and queries them as tabix does. Its output is theirs,
-byte for byte: the same lines in the same order, the same number formatting, the same hits
-bedtools misses with `-sorted`. It is 5 to 12 times faster than bedtools on one thread, and with
+files as bedtools 2.31.1 does. It indexes and queries BED, GFF and VCF as tabix does. Its output
+is theirs, byte for byte: the same lines in the same order, the same number formatting, the same
+hits bedtools misses with `-sorted`. It is 5 to 12 times faster than bedtools on one thread, and with
 `--sorted` it uses about as little memory.
 
 ## Install
@@ -45,7 +45,7 @@ mmbt query repeats.bed.gz chr1:10,000-20,000                 # the records in a 
 
 | mmbt | does what this tabix (htslib 1.19) command does |
 |---|---|
-| `mmbt index F [--csi] [--min-shift N]` | `tabix -p bed F [-C] [-m N]` (`-p gff` for `.gff`, `.gff3`, `.gtf` names) |
+| `mmbt index F [--csi] [--min-shift N]` | `tabix -p bed F [-C] [-m N]` (`-p gff` for `.gff`, `.gff3`, `.gtf` names, `-p vcf` for `.vcf` names or VCF data) |
 | `mmbt query F [--header] REGION...` | `tabix [-h] F REGION...` |
 | `mmbt query F --list` | `tabix -l F` |
 
@@ -94,7 +94,7 @@ reads tabix and CSI indexes and queries a file by region. The BED parser is avai
   than 2^29 bases). It is the index tabix writes, the same bytes once decompressed, so tabix,
   bcftools and IGV read it.
 - **stderr** says what mmbt is doing: a start line, progress on runs of more than 2 s, and a
-  summary with the time, CPU and peak memory (the number to size an LSF job's memory from).
+  summary with the time, CPU and peak memory (to size an LSF job's memory from).
 
   ```text
   $ mmbt join as.bed bs.bed --sorted -j 6 > hits.bed

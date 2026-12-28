@@ -12,6 +12,9 @@ matched, and every place mmbt differs on purpose.
 `index` and `query` are compared with tabix (htslib 1.19) the same way (`tests/tabix.rs`, 300
 cases; `MMBT_TABIX` names tabix): random BGZF files with blocks of every size, empty blocks,
 records on window and block boundaries, zero-length and very long records, octal and hex numbers,
-comments, CRLF, GFF and CSI. The two index files must be the same bytes once decompressed, each
-must read back unchanged, and queries with either index must print what tabix prints.
+comments, CRLF, GFF, CSI, and VCF (SNPs, indels, `<DEL>` records ending at INFO/END written
+every way htslib reads or ignores it, breakends, headers longer than a block, `##contig`
+lengths that size a CSI index, the preset picked from a `.vcf.gz` name or the data). The two
+index files must be the same bytes once decompressed, each must read back unchanged, and
+queries with either index must print what tabix prints.
 

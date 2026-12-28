@@ -3,6 +3,9 @@
 
 /// `TBX_UCSC`: the begin column is 0-based (BED), not 1-based.
 pub const UCSC: i32 = 0x10000;
+/// `TBX_VCF`: the end is the begin plus the length of REF (column 4), or
+/// INFO's `END` (column 8).
+pub const VCF: i32 = 2;
 
 /// How tabix reads a line (htslib's `tbx_conf_t`, stored in every tabix
 /// index): the format flags, the 1-based sequence, begin and end columns,
@@ -10,7 +13,7 @@ pub const UCSC: i32 = 0x10000;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conf {
     /// 0 for a 1-based begin column, `0x10000` (htslib's `TBX_UCSC`) for a
-    /// 0-based one (SAM and VCF presets are not supported)
+    /// 0-based one, 2 (`TBX_VCF`) for VCF (the SAM preset is not supported)
     pub preset: i32,
     /// column holding the sequence name
     pub sc: i32,
@@ -29,15 +32,24 @@ impl Conf {
     pub const BED: Conf = Conf { preset: UCSC, sc: 1, bc: 2, ec: 3, meta: b'#' as i32, skip: 0 };
     /// `tabix -p gff`: 1-based, columns 1, 4 and 5 (GFF3 and GTF).
     pub const GFF: Conf = Conf { preset: 0, sc: 1, bc: 4, ec: 5, meta: b'#' as i32, skip: 0 };
+    /// `tabix -p vcf`: 1-based, columns 1 and 2; the end from REF or
+    /// INFO/END.
+    pub const VCF: Conf = Conf { preset: VCF, sc: 1, bc: 2, ec: 0, meta: b'#' as i32, skip: 0 };
 
     /// Whether the begin column is 0-based.
     pub fn zero_based(&self) -> bool {
         self.preset & UCSC != 0
     }
 
+    /// Whether the end comes from REF and INFO/END (`TBX_VCF`).
+    pub fn is_vcf(&self) -> bool {
+        self.preset & 0xffff == VCF
+    }
+
     /// The last column a record must be read up to.
     fn last_col(&self) -> i32 {
-        self.sc.max(self.bc).max(self.ec)
+        let last = self.sc.max(self.bc).max(self.ec);
+        if self.is_vcf() { last.max(8) } else { last }
     }
 }
 
@@ -148,15 +160,22 @@ fn number(line: &[u8], b: usize, i: usize) -> (i64, usize) {
     strtoll(&line[b..])
 }
 
+/// Set by [`parse1`]: a 1-based begin was 0 or less, and read as 0 (tabix
+/// warns "Coordinate <= 0 detected").
+pub const LOW: u8 = 1;
+/// Set by [`parse1`]: a VCF record's INFO/END is at or before its begin,
+/// and was ignored (tabix warns "VCF INFO/END=... is smaller than POS").
+pub const BAD_END: u8 = 2;
+
 /// `tbx_parse1`: the interval of `line` (without its newline), or `None`
 /// for a line tabix cannot read as a record (no number where the begin
 /// should be, too few columns). A NUL byte separates columns as a tab
-/// does. `low` is set when a 1-based begin was 0 or less (tabix warns
-/// "Coordinate <= 0 detected" and uses 0).
-pub fn parse1(conf: &Conf, line: &[u8], low: &mut bool) -> Option<Intv> {
+/// does. Sets [`LOW`] and [`BAD_END`] in `warn` for what tabix warns of.
+pub fn parse1(conf: &Conf, line: &[u8], warn: &mut u8) -> Option<Intv> {
     let len = line.len();
     let (mut b, mut id) = (0usize, 1i32);
     let (mut name, mut beg, mut end) = (None, -1i64, -1i64);
+    let vcf = conf.is_vcf();
     let last = conf.last_col();
     loop {
         let i = memchr::memchr2(b'\t', 0, &line[b..]).map_or(len, |x| b + x);
@@ -177,11 +196,26 @@ pub fn parse1(conf: &Conf, line: &[u8], low: &mut bool) -> Option<Intv> {
                 end = end.wrapping_add(1);
             }
             if beg < 0 {
-                *low = true;
+                *warn |= LOW;
                 beg = 0;
             }
             if end < 1 {
                 end = 1;
+            }
+        } else if vcf {
+            if id == 4 {
+                // REF: the end is the begin plus its length
+                if b < i {
+                    end = beg.wrapping_add((i - b) as i64);
+                }
+            } else if id == 8
+                && let Some(v) = info_end(&line[b..i])
+            {
+                if v <= beg {
+                    *warn |= BAD_END;
+                } else {
+                    end = v;
+                }
             }
         } else if id == conf.ec {
             let (v, used) = number(line, b, i);
@@ -201,6 +235,75 @@ pub fn parse1(conf: &Conf, line: &[u8], low: &mut bool) -> Option<Intv> {
         Some(name) if beg >= 0 && end >= 0 => Some(Intv { name, beg, end }),
         _ => None,
     }
+}
+
+/// The `END` of a VCF INFO column `f`, found as `tbx_parse1` finds it: `f`
+/// starts with `END=`, or holds `;END=` (so `SVEND=` alone is not it).
+/// `None` if neither, or if the value starts with `.`; else the value as
+/// C's `strtoll` reads it (0 if it is not a number).
+fn info_end(f: &[u8]) -> Option<i64> {
+    // built once: `memmem::find` builds a searcher on every call for an
+    // INFO of 64 bytes or more, as most callers write
+    static SEMI_END: std::sync::LazyLock<memchr::memmem::Finder<'static>> =
+        std::sync::LazyLock::new(|| memchr::memmem::Finder::new(b";END="));
+    let at = if f.starts_with(b"END=") { 4 } else { SEMI_END.find(f)? + 5 };
+    if f.get(at) == Some(&b'.') {
+        return None;
+    }
+    Some(strtoll(&f[at..]).0)
+}
+
+/// C's `strtoll(s, NULL, 10)` up to the end of `s`: leading white space, a
+/// sign, decimal digits; out of range gives the nearest of `i64::MIN` and
+/// `i64::MAX`; 0 if there is no number.
+fn strtoll10(s: &[u8]) -> i64 {
+    let at = |i: usize| s.get(i).copied().unwrap_or(0);
+    let mut i = 0;
+    while c_space(at(i)) {
+        i += 1;
+    }
+    let neg = match at(i) {
+        b'-' => {
+            i += 1;
+            true
+        }
+        b'+' => {
+            i += 1;
+            false
+        }
+        _ => false,
+    };
+    let limit: u64 = if neg { 1 << 63 } else { (1 << 63) - 1 };
+    let (mut acc, mut over) = (0u64, false);
+    while at(i).is_ascii_digit() {
+        match acc.checked_mul(10).and_then(|a| a.checked_add((at(i) - b'0') as u64)) {
+            Some(a) if a <= limit => acc = a,
+            _ => over = true,
+        }
+        i += 1;
+    }
+    if over {
+        if neg { i64::MIN } else { i64::MAX }
+    } else if neg {
+        (acc as i64).wrapping_neg()
+    } else {
+        acc as i64
+    }
+}
+
+/// The length htslib's `adjust_max_ref_len_vcf` reads from a VCF header
+/// line, to size a CSI index: for a line starting `##contig`, the number
+/// after the first `length` that follows (past spaces and `=`), read as
+/// `strtoll(.., 10)` reads it. `None` for other lines. The line ends at its
+/// first NUL, as a C string does.
+pub fn contig_len(line: &[u8]) -> Option<i64> {
+    let line = &line[..memchr::memchr(0, line).unwrap_or(line.len())];
+    let rest = line.strip_prefix(b"##contig")?;
+    let mut p = memchr::memmem::find(rest, b"length")? + 6;
+    while matches!(rest.get(p), Some(b' ' | b'=')) {
+        p += 1;
+    }
+    Some(strtoll10(&rest[p..]))
 }
 
 #[cfg(test)]
@@ -256,8 +359,8 @@ mod tests {
     #[test]
     fn records_read_as_tabix_reads_them() {
         fn p<'a>(c: &Conf, s: &'a str) -> Option<(&'a str, i64, i64, bool)> {
-            let mut low = false;
-            parse1(c, s.as_bytes(), &mut low).map(|v| (&s[v.name.0..v.name.1], v.beg, v.end, low))
+            let mut warn = 0;
+            parse1(c, s.as_bytes(), &mut warn).map(|v| (&s[v.name.0..v.name.1], v.beg, v.end, warn & LOW != 0))
         }
         assert_eq!(p(&Conf::BED, "chr1\t10\t20\tx"), Some(("chr1", 10, 20, false)));
         // two columns: a one-base interval
@@ -277,5 +380,52 @@ mod tests {
         assert_eq!(p(&Conf::GFF, "c\tsrc\tgene\t0\t200"), Some(("c", 0, 200, true)));
         // a NUL separates columns
         assert_eq!(p(&Conf::BED, "c\x003\t4"), Some(("c", 3, 4, false)));
+    }
+
+    #[test]
+    fn vcf_records_end_as_tabix_ends_them() {
+        fn p(s: &str) -> Option<(i64, i64, u8)> {
+            let mut warn = 0;
+            parse1(&Conf::VCF, s.as_bytes(), &mut warn).map(|v| (v.beg, v.end, warn))
+        }
+        let rec = |pos: &str, r: &str, info: &str| format!("chr1\t{pos}\t.\t{r}\tA\t50\tPASS\t{info}\tGT\t0|1");
+        // a SNP and a deletion: POS plus the length of REF
+        assert_eq!(p(&rec("100", "C", ".")), Some((99, 100, 0)));
+        assert_eq!(p(&rec("100", "CTTG", "DP=5")), Some((99, 103, 0)));
+        // symbolic alleles end at INFO/END, at the start of INFO or after a ';'
+        assert_eq!(p(&rec("100", "N", "END=500")), Some((99, 500, 0)));
+        assert_eq!(p(&rec("100", "N", "SVTYPE=DEL;END=500;SVLEN=-400")), Some((99, 500, 0)));
+        // SVEND= is not END=, but a later ;END= is
+        assert_eq!(p(&rec("100", "N", "SVEND=500")), Some((99, 100, 0)));
+        assert_eq!(p(&rec("100", "N", "SVEND=7;END=500")), Some((99, 500, 0)));
+        // END=. is no END; END in hex, as strtoll(.., 0) reads it
+        assert_eq!(p(&rec("100", "N", "END=.")), Some((99, 100, 0)));
+        assert_eq!(p(&rec("100", "N", "END=0x200")), Some((99, 512, 0)));
+        // an END at or before the begin is ignored, with a warning
+        assert_eq!(p(&rec("100", "N", "END=99")), Some((99, 100, BAD_END)));
+        assert_eq!(p(&rec("100", "NA", "END=x")), Some((99, 101, BAD_END)));
+        assert_eq!(p(&rec("100", "N", "END=100")), Some((99, 100, 0)));
+        // no REF: the end stays 1, as tabix leaves it
+        assert_eq!(p("chr1\t100\t.\t\tA"), Some((99, 1, 0)));
+        assert_eq!(p("chr1\t100"), Some((99, 1, 0)));
+        assert_eq!(p("chr1\t0\t.\tA"), Some((0, 1, LOW)));
+        assert_eq!(p("chr1\tx\t.\tA"), None);
+        // INFO is the last column: it ends at the end of the line
+        assert_eq!(p("c\t10\t.\tA\tG\t.\t.\tEND=20"), Some((9, 20, 0)));
+    }
+
+    #[test]
+    fn contig_lengths_read_as_htslib_reads_them() {
+        let l = |s: &str| contig_len(s.as_bytes());
+        assert_eq!(l("##contig=<ID=chr1,length=248956422>"), Some(248956422));
+        assert_eq!(l("##contig=<ID=chr1, length = 1000>"), Some(1000));
+        assert_eq!(l("##contig=<length=010,ID=c>"), Some(10));
+        // the first `length`, even inside the ID
+        assert_eq!(l("##contig=<ID=length7,length=1000>"), Some(7));
+        assert_eq!(l("##contig=<ID=chr1>"), None);
+        assert_eq!(l("##contig=<ID=c,length=x>"), Some(0));
+        assert_eq!(l("##contig=<ID=c,length=99999999999999999999>"), Some(i64::MAX));
+        assert_eq!(l("##INFO=<ID=END,length=5>"), None);
+        assert_eq!(l("#CHROM\tPOS"), None);
     }
 }

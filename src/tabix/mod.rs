@@ -1,6 +1,7 @@
-//! Tabix (`.tbi`) and CSI (`.csi`) indexes of BGZF-compressed BED and GFF
-//! files: [`build()`] makes one as `tabix` does, and a [`Query`] prints the
-//! records in a region with one, as `tabix FILE REGION` does.
+//! Tabix (`.tbi`) and CSI (`.csi`) indexes of BGZF-compressed BED, GFF and
+//! VCF files: [`build()`] makes one as `tabix` does, and a [`Query`] prints
+//! the records in a region with one, as `tabix FILE REGION` does (a VCF
+//! record spans POS to its INFO/END, or to the end of REF).
 //!
 //! Both follow htslib 1.19 step by step (`tbx.c`, `hts.c`, `bgzf.c`): which
 //! lines are records and where they begin and end, the virtual offsets of

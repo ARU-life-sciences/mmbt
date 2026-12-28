@@ -459,6 +459,26 @@ khash.h), and every behaviour below was checked against the tabix 1.19 binary.
   `skip` lines and those starting with the comment character; with the BED preset mmbt also takes
   `track` and `browser` lines before the first record as header lines (below). A trailing `\r` is
   dropped, as `bgzf_getline` does.
+- **VCF records** (`parse.rs`, the `TBX_VCF` branch of `tbx_parse1`; `tbx_conf_vcf` is columns 1
+  and 2, 1-based, comment character `#`): POS of 0 or less is read as 1, as GFF's start is. The
+  end is POS plus the length of REF (column 4); an empty REF leaves it at 1, before the begin, an
+  error in both tools. INFO (column 8) can move the end: htslib looks for `END=` at the start of
+  INFO, else for the first `;END=`, so `SVEND=5` alone is no END but `SVEND=5;END=900` is. A
+  value of `.` is no END, anything else is read with `strtoll` (`END=x` is 0, `END=0x200` is 512),
+  and an END at or before POS is ignored with a warning, tabix's once and mmbt's with the count
+  and the first line. A line needs only its first two columns to be a record. `mmbt index` picks
+  this preset for names ending `.vcf` (also `.gz`, `.bgz`) and, as tabix does by content, for
+  files whose first line starts `##fileformat=VCF`.
+- **A VCF's CSI index** (`build.rs`, `adjust_max_ref_len_vcf` and `adjust_n_lvls` in tbx.c and
+  hts.c): tabix sizes it from the header, not for 100 Gb sequences as for BED and GFF. The longest
+  `##contig` length (htslib reads the first `length` after `##contig`, skips spaces and `=`, then
+  a base-10 number, so `ID=length7` reads as 7), plus 256, sets the number of levels; a header
+  with no lengths gets 100 Gb. At min_shift 14, contigs under 2^32 bases give 6 levels where BED
+  gets 8. A record past what the header allows is refused by both, and mmbt's message names the
+  header. htslib counts bins as `((1 << (3 * n_lvls + 3)) - 1) / 7` in a C `int`, which overflows
+  at 10 levels: tabix then writes a broken index (at 10 levels its pseudo-bin is numbered 1, a real
+  bin, and no bin gets its offset or is merged), so mmbt refuses such a header and suggests a
+  larger `--min-shift`.
 - **Offsets** (`bgzf.rs`): `bgzf_tell` after a line that ends with the last byte of a block is the
   next block's start (offset 0), which may be an empty block; reading passes over empty blocks;
   after a seek the offset in the block is kept until the block is read. The builder computes the
@@ -483,7 +503,8 @@ khash.h), and every behaviour below was checked against the tabix 1.19 binary.
   decimals and exponents, `chr:-100` (1-100), `chr:100-` (to the end), `chr:0-10` (from 1), a
   trailing comma. Lines are printed as tabix's `puts` prints them: up to a NUL, then a newline.
   `--header` prints the leading lines starting with the comment character (and, for BED, `track`
-  and `browser` lines).
+  and `browser` lines). A VCF query finds a structural variant by its END, since the index holds
+  each record's whole span.
 
 Where mmbt differs from tabix, on purpose:
 
@@ -497,8 +518,10 @@ Where mmbt differs from tabix, on purpose:
   not 0, so after another region it carries on from where that region stopped.
 - A region tabix cannot use (an unknown sequence, an empty or malformed range) is passed over
   with a warning; stdout is the same as tabix's.
-- Without `--preset`, files named `.gff`, `.gff3` or `.gtf` (also `.gz`, `.bgz`) are read as GFF
-  and everything else as BED; tabix reads unknown names as GFF.
+- Without `--preset`, files named `.gff`, `.gff3` or `.gtf` (also `.gz`, `.bgz`) are read as GFF,
+  `.vcf` and files starting `##fileformat=VCF` as VCF, and everything else as BED; tabix reads
+  unknown names as GFF (tabix knows only `.gff.gz`, `.bed.gz` and `.vcf.gz` among them), and also
+  tells BAM, CRAM and BCF by content, which mmbt does not index.
 - `--regions FILE` takes a BED file, each line a region in file order; it is not `tabix -R`.
 - `mmbt index` refuses a file that is plain gzip, not BGZF, and says how to make one.
 

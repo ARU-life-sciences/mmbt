@@ -300,8 +300,8 @@ impl<'a> Query<'a> {
         if !self.cur.getline(&mut self.line)? {
             return Ok(None);
         }
-        let mut low = false;
-        let Some(iv) = parse1(&self.index.conf, &self.line, &mut low) else {
+        let mut warn = 0;
+        let Some(iv) = parse1(&self.index.conf, &self.line, &mut warn) else {
             self.skipped += 1;
             return Ok(Some(None));
         };
@@ -420,7 +420,7 @@ impl<'a> Query<'a> {
     }
 
     /// Prints the records with no position, as the region `*` does (none in
-    /// BED or GFF).
+    /// BED, GFF or VCF).
     pub fn no_coor(&mut self, out: &mut dyn Write) -> Result<u64> {
         let meta = self.index.meta_bin();
         let last = self.index.refs.iter().filter_map(|r| r.meta(meta)?.chunks.first().map(|c| c.1)).max();

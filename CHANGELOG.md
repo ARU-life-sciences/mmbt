@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `mmbt index` indexes VCF as `tabix -p vcf` does (`--preset vcf`, or picked from a `.vcf.gz`
+  name or a first line starting `##fileformat=VCF`): a record ends at its INFO/END, or at POS plus
+  the length of REF, so `mmbt query` finds structural variants by their END too. A CSI index is
+  sized from the header's `##contig` lengths, as tabix sizes it. The index is tabix 1.19's, the
+  same bytes once decompressed.
 - mmft 0.9.0. Nothing changes for mmbt: 0.9.0 only adds to mmft's API.
 
 ## 0.3.0 (Athroostachys)

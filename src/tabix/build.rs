@@ -5,7 +5,7 @@
 use super::bgzf::{self, Block};
 use super::index::{Bin, BinHash, Format, Index, Ref, bin_bot, bin_first, bin_parent, reg2bin};
 use super::khash::KHash;
-use super::parse::{Conf, Intv, parse1};
+use super::parse::{BAD_END, Conf, Intv, LOW, VCF, contig_len, parse1};
 use anyhow::{Result, bail};
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -16,6 +16,11 @@ use std::path::Path;
 const MIN_MARKER_DIST: u64 = 0x10000;
 /// `TBX_MAX_SHIFT`
 const MAX_SHIFT: i32 = 31;
+/// The most levels a CSI index of htslib's can have: it counts the bins as
+/// `((1 << (3 * n_lvls + 3)) - 1) / 7` in a C `int`, which overflows at 10.
+/// tabix 1.19 then writes a broken index (at 10 levels its pseudo-bin is
+/// numbered 1, a real bin, and no bin gets its offset or is merged).
+const MAX_LVLS: i32 = 9;
 
 /// Which kind of file is indexed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -24,15 +29,41 @@ pub enum Preset {
     Bed,
     /// GFF3 and GTF: 1-based, columns 1, 4 and 5
     Gff,
+    /// VCF: 1-based, columns 1 and 2; a record ends at POS plus the length
+    /// of REF, or at INFO/END
+    Vcf,
 }
 
 impl Preset {
-    /// The preset a file's name implies: GFF for names ending in `.gff`,
-    /// `.gff3` or `.gtf` (then `.gz` or `.bgz`), else BED.
-    pub fn from_name(path: &Path) -> Preset {
+    /// The preset a file's name implies, if any: GFF for names ending in
+    /// `.gff`, `.gff3` or `.gtf`, VCF for `.vcf`, BED for `.bed` and
+    /// `.bedgraph` (each then `.gz` or `.bgz`, in any case).
+    fn named(path: &Path) -> Option<Preset> {
         let n = path.to_string_lossy().to_ascii_lowercase();
         let n = n.strip_suffix(".gz").or_else(|| n.strip_suffix(".bgz")).unwrap_or(&n);
-        if [".gff", ".gff3", ".gtf"].iter().any(|e| n.ends_with(e)) { Preset::Gff } else { Preset::Bed }
+        let is = |exts: &[&str]| exts.iter().any(|e| n.ends_with(e));
+        if is(&[".gff", ".gff3", ".gtf"]) {
+            Some(Preset::Gff)
+        } else if is(&[".vcf"]) {
+            Some(Preset::Vcf)
+        } else if is(&[".bed", ".bedgraph"]) {
+            Some(Preset::Bed)
+        } else {
+            None
+        }
+    }
+
+    /// The preset a file's name implies: GFF for names ending in `.gff`,
+    /// `.gff3` or `.gtf`, VCF for `.vcf` (then `.gz` or `.bgz`), else BED.
+    pub fn from_name(path: &Path) -> Preset {
+        Preset::named(path).unwrap_or(Preset::Bed)
+    }
+
+    /// The preset of a file, picked as tabix picks it: by its name, as
+    /// [`Preset::from_name`]; for a name that implies none, VCF if the data
+    /// starts with `##fileformat=VCF`, else BED.
+    pub fn from_file(path: &Path) -> Preset {
+        Preset::named(path).unwrap_or_else(|| if starts_vcf(path) { Preset::Vcf } else { Preset::Bed })
     }
 
     /// How tabix reads lines of this kind.
@@ -40,8 +71,32 @@ impl Preset {
         match self {
             Preset::Bed => Conf::BED,
             Preset::Gff => Conf::GFF,
+            Preset::Vcf => Conf::VCF,
         }
     }
+}
+
+/// Whether BGZF file `path` holds VCF: its data starts with
+/// `##fileformat=VCF`, as htslib's `hts_detect_format` tells. False if it
+/// cannot be read.
+fn starts_vcf(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(path) else { return false };
+    // a BGZF block is at most 64 KiB, so this holds the first two
+    let mut head = Vec::new();
+    if f.take(1 << 17).read_to_end(&mut head).is_err() {
+        return false;
+    }
+    let (mut d, mut text, mut at) = (libdeflater::Decompressor::new(), Vec::new(), 0);
+    // past empty blocks
+    while text.len() < 16 {
+        let Ok(Some(size)) = bgzf::block_size(&head, at, "") else { break };
+        if at + size > head.len() || bgzf::inflate_onto(&mut d, &head, at, size, &mut text, "").is_err() {
+            break;
+        }
+        at += size;
+    }
+    text.starts_with(b"##fileformat=VCF")
 }
 
 /// How to build an index.
@@ -86,6 +141,11 @@ pub struct Summary {
     /// records with a begin of 0 or less in a 1-based column (read as 0,
     /// as tabix does)
     pub low: u64,
+    /// VCF records whose INFO/END is at or before POS; as tabix does, the
+    /// END was ignored, and the record ends at POS plus the length of REF
+    pub bad_end: u64,
+    /// the first of them
+    pub first_bad_end: Option<u64>,
 }
 
 /// A bin's chunks while the index is built (its `loff` is set when its
@@ -363,11 +423,13 @@ fn compress_binning(bins: &mut Vec<Bin>, n_bins: u32, n_lvls: i32) {
     });
 }
 
-/// `adjust_n_lvls`: enough levels for sequences of `max_len`.
+/// `adjust_n_lvls`: enough levels for sequences of `max_len`, stopping at
+/// one more than [`MAX_LVLS`] (which the caller refuses). A length so near
+/// 2^63 that adding 256 overflows reads as negative, as it does in C.
 fn adjust_n_lvls(min_shift: i32, mut n_lvls: i32, max_len: i64) -> i32 {
     let mut s = 1i64 << (min_shift + n_lvls * 3);
-    let max_len = max_len + 256;
-    while max_len > s {
+    let max_len = max_len.wrapping_add(256);
+    while max_len > s && n_lvls <= MAX_LVLS {
         n_lvls += 1;
         s <<= 3;
     }
@@ -393,14 +455,25 @@ struct Indexer<'a> {
     names: Vec<Vec<u8>>,
     ids: HashMap<Vec<u8>, i32>,
     last: (Vec<u8>, i32),
+    /// for a VCF's CSI: the longest `##contig` length in the header
+    max_ref_len: i64,
     sum: Summary,
 }
 
 impl Indexer<'_> {
+    /// How to sort the file, for an error.
+    fn sort_hint(&self) -> String {
+        if self.opts.conf.is_vcf() {
+            "sort it by chromosome, then POS, as `bcftools sort` does".to_string()
+        } else {
+            format!("sort with `mmbt sort {} --output OUT.bed.gz`", self.what)
+        }
+    }
+
     /// One line, ending (its newline included) at uncompressed offset
     /// `end`; `pre` is what [`parse1`] gave for it, if it was parsed
     /// already (on a worker thread).
-    fn line(&mut self, line: &[u8], end: u64, pre: Option<(Option<Intv>, bool)>) -> Result<()> {
+    fn line(&mut self, line: &[u8], end: u64, pre: Option<(Option<Intv>, u8)>) -> Result<()> {
         let tell = bgzf::tell_after(self.blocks, &mut self.k, end);
         self.tell = tell;
         self.lineno += 1;
@@ -412,6 +485,15 @@ impl Indexer<'_> {
             || first == c.meta
             || (self.b.is_none() && self.opts.bed_header && (line.starts_with(b"track") || line.starts_with(b"browser")))
         {
+            // htslib sizes a VCF's CSI index by the header's contig lengths
+            if self.b.is_none()
+                && first == c.meta
+                && c.preset == VCF
+                && self.opts.format == Format::Csi
+                && let Some(len) = contig_len(line)
+            {
+                self.max_ref_len = self.max_ref_len.max(len);
+            }
             self.head_off = tell;
             self.sum.comments += 1;
             return Ok(());
@@ -421,17 +503,25 @@ impl Indexer<'_> {
             let mut min_shift = 14;
             if self.opts.format == Format::Csi {
                 min_shift = self.opts.min_shift;
-                // with no lengths in a BED or GFF header, htslib assumes
-                // sequences of up to 100 Gb
-                n_lvls = adjust_n_lvls(min_shift, (MAX_SHIFT - min_shift + 2) / 3, 100 << 30);
+                // the longest ##contig length in a VCF header; with none
+                // (as in BED and GFF), htslib assumes up to 100 Gb
+                let max_len = if self.max_ref_len > 0 { self.max_ref_len } else { 100 << 30 };
+                n_lvls = adjust_n_lvls(min_shift, (MAX_SHIFT - min_shift + 2) / 3, max_len);
+                if n_lvls > MAX_LVLS {
+                    bail!(
+                        "{}: the header's ##contig length {} needs a CSI index of more than {MAX_LVLS} levels, which htslib cannot count (tabix writes a broken one): correct the header, or use a larger --min-shift",
+                        self.what,
+                        self.max_ref_len
+                    );
+                }
             }
             self.b = Some(Builder::new(self.opts.format, self.head_off, min_shift, n_lvls));
         }
-        let (iv, low) = match pre {
+        let (iv, warn) = match pre {
             Some(p) => p,
             None => {
-                let mut low = false;
-                (parse1(c, line, &mut low), low)
+                let mut warn = 0;
+                (parse1(c, line, &mut warn), warn)
             }
         };
         let Some(iv) = iv else {
@@ -439,8 +529,12 @@ impl Indexer<'_> {
             self.sum.first_skipped.get_or_insert(self.lineno);
             return Ok(());
         };
-        if low {
+        if warn & LOW != 0 {
             self.sum.low += 1;
+        }
+        if warn & BAD_END != 0 {
+            self.sum.bad_end += 1;
+            self.sum.first_bad_end.get_or_insert(self.lineno);
         }
         let name = &line[iv.name.0..iv.name.1];
         let tid = if name == self.last.0.as_slice() {
@@ -466,20 +560,23 @@ impl Indexer<'_> {
                 PushError::Range { max } => {
                     let hint = if self.opts.format == Format::Tbi {
                         "a .tbi holds positions up to 2^29 (536,870,912); use --csi".to_string()
+                    } else if self.max_ref_len > 0 {
+                        format!(
+                            "this CSI index holds positions up to {max}, as tabix sizes it for the longest ##contig length in the header ({}): correct the header, or use a larger --min-shift",
+                            self.max_ref_len
+                        )
                     } else {
                         format!("this CSI index holds positions up to {max}; use a larger --min-shift")
                     };
                     bail!("{at}: {n}:{}-{} is past what this index can hold: {hint}", iv.beg, iv.end)
                 }
                 PushError::NotContinuous => bail!(
-                    "{at}: {n} comes back after other sequences: an index needs each sequence's records together, sorted by begin (sort with `mmbt sort {} --output OUT.bed.gz`)",
-                    self.what
+                    "{at}: {n} comes back after other sequences: an index needs each sequence's records together, sorted by begin ({})",
+                    self.sort_hint()
                 ),
-                PushError::Unsorted { prev } => bail!(
-                    "{at}: not sorted: {n}:{} comes after {n}:{prev} (sort with `mmbt sort {} --output OUT.bed.gz`)",
-                    iv.beg,
-                    self.what
-                ),
+                PushError::Unsorted { prev } => {
+                    bail!("{at}: not sorted: {n}:{} comes after {n}:{prev} ({})", iv.beg, self.sort_hint())
+                }
                 PushError::EndBeforeBegin => {
                     bail!("{at}: the end ({}) is before the begin ({}), which an index cannot hold", iv.end, iv.beg)
                 }
@@ -517,7 +614,7 @@ impl Indexer<'_> {
                 beg: i64::from_le_bytes(e[16..24].try_into().unwrap()),
                 end: i64::from_le_bytes(e[24..32].try_into().unwrap()),
             });
-            self.line(&data[s..nl], self.base + nl as u64 + 1, Some((iv, e[12] & 2 != 0)))?;
+            self.line(&data[s..nl], self.base + nl as u64 + 1, Some((iv, e[12] >> 1)))?;
             s = nl + 1;
         }
         self.carry.extend_from_slice(&data[s..]);
@@ -549,12 +646,12 @@ fn parse_lines(conf: &Conf, buf: &mut Vec<u8>, len: usize) {
             let nl = s + memchr::memchr(b'\n', &text[s..]).expect("counted");
             let line = &text[s..nl];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
-            let mut low = false;
+            let mut warn = 0;
             e[0..4].copy_from_slice(&(nl as u32).to_le_bytes());
-            if let Some(iv) = parse1(conf, line, &mut low) {
+            if let Some(iv) = parse1(conf, line, &mut warn) {
                 e[4..8].copy_from_slice(&(iv.name.0 as u32).to_le_bytes());
                 e[8..12].copy_from_slice(&(iv.name.1 as u32).to_le_bytes());
-                e[12] = 1 | if low { 2 } else { 0 };
+                e[12] = 1 | warn << 1;
                 e[16..24].copy_from_slice(&iv.beg.to_le_bytes());
                 e[24..32].copy_from_slice(&iv.end.to_le_bytes());
             }
@@ -569,8 +666,8 @@ fn parse_lines(conf: &Conf, buf: &mut Vec<u8>, len: usize) {
 }
 
 /// Builds the index of BGZF file `path`, as `tabix -p bed` (or `-p gff`,
-/// `-C`, `-m`) does: the same records, offsets and bins, so the file
-/// [`Index::write`] makes holds, once decompressed, the bytes of tabix's.
+/// `-p vcf`, `-C`, `-m`) does: the same records, offsets and bins, so the
+/// file [`Index::write`] makes holds, once decompressed, the bytes of tabix's.
 /// Like tabix, lines that are not records are passed over (they are
 /// counted in the [`Summary`]); the file must be sorted by sequence, then
 /// begin.
@@ -581,8 +678,8 @@ fn parse_lines(conf: &Conf, buf: &mut Vec<u8>, len: usize) {
 pub fn build(path: impl AsRef<Path>, opts: &IndexOpts, progress: &mmio::log::Progress) -> Result<(Index, Summary)> {
     let path = path.as_ref();
     let what = path.display().to_string();
-    if !matches!(opts.conf.preset, 0 | super::parse::UCSC) {
-        bail!("only BED-like and GFF-like files can be indexed (preset {:#x})", opts.conf.preset);
+    if !matches!(opts.conf.preset, 0 | super::parse::UCSC | VCF) {
+        bail!("only BED-like, GFF-like and VCF files can be indexed (preset {:#x})", opts.conf.preset);
     }
     if opts.format == Format::Csi && !(10..=30).contains(&opts.min_shift) {
         bail!("--min-shift {} is out of range: use 10 to 30 (tabix's default is 14)", opts.min_shift);
@@ -617,6 +714,7 @@ pub fn build(path: impl AsRef<Path>, opts: &IndexOpts, progress: &mmio::log::Pro
         names: Vec::new(),
         ids: HashMap::new(),
         last: (Vec::new(), -1),
+        max_ref_len: 0,
         sum: Summary::default(),
     };
     let mut done = 0usize;

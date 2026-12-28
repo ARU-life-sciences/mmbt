@@ -18,7 +18,7 @@ The commands, inputs, threads, run log, errors, bedtools syntax, indexes and `--
 
 | mmbt | does what this tabix (htslib 1.19) command does |
 |---|---|
-| `mmbt index F [--csi] [--min-shift N]` | `tabix -p bed F [-C] [-m N]` (`-p gff` for `.gff`, `.gff3`, `.gtf` names) |
+| `mmbt index F [--csi] [--min-shift N]` | `tabix -p bed F [-C] [-m N]` (`-p gff` for `.gff`, `.gff3`, `.gtf` names, `-p vcf` for `.vcf` names or VCF data) |
 | `mmbt query F REGION...` | `tabix F REGION...` |
 | `mmbt query F --header REGION...` | `tabix -h F REGION...` |
 | `mmbt query F --list` | `tabix -l F` |
@@ -64,7 +64,10 @@ tabix in three places, each where tabix goes wrong: `track` and `browser` lines 
 BED file are header lines (tabix indexes them as records it cannot read, and its queries that
 reach them fail); a query passes over lines that are not records (tabix stops with an error); and
 the region `.` always starts from the first record. A file to index must
-be BGZF-compressed and sorted: `mmbt sort IN --output OUT.bed.gz` writes one.
+be BGZF-compressed and sorted: `mmbt sort IN --output OUT.bed.gz` writes one (for a VCF,
+`bcftools sort`). A VCF record ends at its INFO/END, or at the end of REF, so a query finds a
+structural variant by any base it covers; a CSI index of a VCF is sized from the header's
+`##contig` lengths, as tabix sizes it.
 
 Without `--sorted`, B is held in memory, indexed as bedtools indexes it, and the hits of each A
 record come in bedtools' (bin) order; `--sort-hits` orders them by position, as `-sortout` does.

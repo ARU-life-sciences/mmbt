@@ -259,6 +259,52 @@ fn index_and_query_say_what_is_missing() {
     assert!(text(&o.stderr).contains("mmbt index a.bed.gz"), "{}", text(&o.stderr));
 }
 
+#[test]
+fn vcf_index_then_query() {
+    let d = dir("tabix_vcf");
+    let head = "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000000>\n##contig=<ID=chr2,length=5000>\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\n";
+    let recs = [
+        "chr1\t100\tsnp\tC\tT\t50\tPASS\tDP=5",
+        "chr1\t300\tdel\tN\t<DEL>\t.\tPASS\tSVTYPE=DEL;END=50000",
+        "chr1\t400\tbad\tNA\t<DEL>\t.\tPASS\tEND=10",
+        "chr2\t123\tbnd\tN\tN[chr1:500[\t.\tPASS\tSVTYPE=BND",
+    ];
+    let vcf = format!("{head}{}\n", recs.join("\n"));
+    // not named .vcf.gz: VCF from its first line, as tabix tells
+    std::fs::write(d.join("calls.gz"), bgzf(vcf.as_bytes())).unwrap();
+    let o = mmbt(&d, &["index", "calls.gz", "--verbose"], &[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    let err = text(&o.stderr);
+    assert!(err.contains("4 VCF records on 2 sequences"), "{err}");
+    // END before POS: ignored, with a warning, as tabix does
+    assert!(err.contains("INFO/END at or before their POS (the first is line 7)"), "{err}");
+    // the deletion is found by its END, the bad END reaches POS plus REF
+    let o = mmbt(&d, &["query", "calls.gz", "chr1:10000-20000", "chr1:401-401"], &[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(text(&o.stdout), format!("{}\n{}\n{}\n", recs[1], recs[1], recs[2]));
+    let o = mmbt(&d, &["query", "calls.gz", "--header", "chr2"], &[]);
+    assert_eq!(text(&o.stdout), format!("{head}{}\n", recs[3]));
+    // a CSI's levels come from the longest ##contig length: 6 for 1 Mb,
+    // where BED (no lengths, so 100 Gb assumed) gets 8
+    assert!(mmbt(&d, &["index", "calls.gz", "--csi"], &[]).status.success());
+    let idx = mmbt::tabix::Index::read(d.join("calls.gz.csi")).unwrap();
+    assert_eq!((idx.min_shift, idx.depth), (14, 6));
+    assert_eq!(idx.conf, mmbt::tabix::Conf::VCF);
+    // not sorted: says how to sort a VCF
+    let vcf = format!("{head}{}\n{}\n", recs[1], recs[0]);
+    std::fs::write(d.join("u.vcf.gz"), bgzf(vcf.as_bytes())).unwrap();
+    let o = mmbt(&d, &["index", "u.vcf.gz"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("bcftools sort"), "{}", text(&o.stderr));
+    // a ##contig length needing more CSI levels than htslib can count
+    let vcf = format!("##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1099511627776>\n{}\n", recs[0]);
+    std::fs::write(d.join("long.vcf.gz"), bgzf(vcf.as_bytes())).unwrap();
+    let o = mmbt(&d, &["index", "long.vcf.gz", "--csi", "--min-shift", "10"], &[]);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(text(&o.stderr).contains("larger --min-shift"), "{}", text(&o.stderr));
+    assert!(mmbt(&d, &["index", "long.vcf.gz", "--csi"], &[]).status.success());
+}
+
 /// `data` as one BGZF block and the end-of-file block.
 fn bgzf(data: &[u8]) -> Vec<u8> {
     let mut c = libdeflater::Compressor::new(libdeflater::CompressionLvl::default());

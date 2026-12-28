@@ -357,22 +357,25 @@ enum Cmd {
         #[command(flatten)]
         overlap: Overlap,
     },
-    /// Index a sorted, BGZF-compressed BED or GFF file, for queries by
+    /// Index a sorted, BGZF-compressed BED, GFF or VCF file, for queries by
     /// region
     ///
     /// Writes FILE.tbi (FILE.csi with --csi): the index `tabix -p bed FILE`
-    /// writes (`-C`, `-m N`), the same bytes once decompressed, so tabix,
-    /// bcftools, IGV and `mmbt query` all read it. FILE must be sorted by
-    /// chromosome, then start: `mmbt sort IN --output FILE.bed.gz` writes
-    /// one. Lines that are not records are passed over, as tabix does;
-    /// `track` and `browser` lines at the top count as header lines (tabix
-    /// indexes them as records it cannot read, and its queries then fail).
+    /// (or `-p gff`, `-p vcf`) writes (`-C`, `-m N`), the same bytes once
+    /// decompressed, so tabix, bcftools, IGV and `mmbt query` all read it.
+    /// FILE must be sorted by chromosome, then start: `mmbt sort IN --output
+    /// FILE.bed.gz` writes one. Lines that are not records are passed over,
+    /// as tabix does; `track` and `browser` lines at the top of a BED file
+    /// count as header lines (tabix indexes them as records it cannot read,
+    /// and its queries then fail). A VCF record ends at POS plus the length
+    /// of REF, or at INFO/END (structural variants), as tabix ends it.
     ///
     /// Examples: `mmbt index peaks.bed.gz`; `mmbt index genes.gff3.gz`;
-    /// `mmbt index long_chromosomes.bed.gz --csi`.
+    /// `mmbt index calls.vcf.gz`; `mmbt index long_chromosomes.bed.gz --csi`.
     Index {
         /// BGZF-compressed input (.gff.gz, .gff3.gz and .gtf.gz are read as
-        /// GFF, the rest as BED)
+        /// GFF, .vcf.gz and data starting `##fileformat=VCF` as VCF, the rest
+        /// as BED)
         file: PathBuf,
         /// Write a CSI index (.csi), which holds chromosomes longer than
         /// 2^29 bases (536,870,912)
@@ -381,7 +384,8 @@ enum Cmd {
         /// With --csi: log2 of the smallest bin, 10 to 30 [default: 14]
         #[arg(short = 'm', long, value_name = "N", requires = "csi")]
         min_shift: Option<i32>,
-        /// How to read the lines [default: from the file's name]
+        /// How to read the lines [default: from the file's name, or vcf if
+        /// it starts `##fileformat=VCF`, else bed]
         #[arg(short = 'p', long, value_enum)]
         preset: Option<PresetArg>,
         /// Replace an existing index
@@ -453,6 +457,9 @@ enum PresetArg {
     Bed,
     /// GFF3, GTF: 1-based, columns 1, 4 and 5 (tabix -p gff)
     Gff,
+    /// VCF: 1-based, columns 1 and 2, ending at POS plus the length of REF
+    /// or at INFO/END (tabix -p vcf)
+    Vcf,
 }
 
 /// A distance: an integer, optionally negative, with an optional k, m or
@@ -612,7 +619,8 @@ fn index(file: &Path, csi: bool, min_shift: Option<i32>, preset: Option<PresetAr
     let preset = match preset {
         Some(PresetArg::Bed) => Preset::Bed,
         Some(PresetArg::Gff) => Preset::Gff,
-        None => Preset::from_name(file),
+        Some(PresetArg::Vcf) => Preset::Vcf,
+        None => Preset::from_file(file),
     };
     let mut o = IndexOpts::new(preset);
     o.threads = threads;
@@ -628,7 +636,11 @@ fn index(file: &Path, csi: bool, min_shift: Option<i32>, preset: Option<PresetAr
     let progress = mmio::log::progress("indexing", total, mmio::log::Unit::Bytes);
     let (index, s) = tabix::build(file, &o, &progress)?;
     progress.finish();
-    let kind = if preset == Preset::Gff { "GFF" } else { "BED" };
+    let kind = match preset {
+        Preset::Bed => "BED",
+        Preset::Gff => "GFF",
+        Preset::Vcf => "VCF",
+    };
     detail!(
         "read {} lines: {} {kind} records on {} sequences, {} header and comment lines",
         fmt::count(s.lines),
@@ -647,6 +659,13 @@ fn index(file: &Path, csi: bool, min_shift: Option<i32>, preset: Option<PresetAr
         warn!(
             "{} records begin at 0 or less in a 1-based column, and were read as beginning at 1, as tabix does (is this BED? then give --preset bed)",
             fmt::count(s.low)
+        );
+    }
+    if s.bad_end > 0 {
+        warn!(
+            "{} records have an INFO/END at or before their POS (the first is line {}): as tabix does, it was ignored, and they end at POS plus the length of REF",
+            fmt::count(s.bad_end),
+            s.first_bad_end.unwrap_or(0)
         );
     }
     index.write(&out, threads)?;

@@ -250,7 +250,7 @@ pub struct Index {
     pub names: Vec<Vec<u8>>,
     /// per sequence id
     pub refs: Vec<Ref>,
-    /// records with no position (none in BED or GFF)
+    /// records with no position (none in BED, GFF or VCF)
     pub n_no_coor: u64,
     ids: HashMap<Vec<u8>, i32>,
 }

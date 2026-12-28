@@ -11,10 +11,15 @@
 //! boundaries, zero-length and very long records, numbers tabix reads as
 //! octal or hex, comments and lines that are not records, CRLF, no newline
 //! at the end, GFF, CSI with several bin sizes, and region strings of
-//! every form. Where mmbt differs from tabix on purpose (DESIGN.md), the
-//! test checks that instead: after a line that is not a record tabix stops
-//! with an error and mmbt goes on (so tabix's output must begin mmbt's),
-//! and a leading `track` line is a header line for mmbt.
+//! every form. VCF files add SNPs, indels, symbolic deletions and
+//! insertions ending at INFO/END (written every way htslib reads or skips
+//! it), breakends, long headers, `##contig` lengths that size a CSI index
+//! (some written oddly, some shorter than the records), records past 2^32,
+//! and the preset picked from a `.vcf.gz` name or from the data. Where mmbt
+//! differs from tabix on purpose (DESIGN.md), the test checks that
+//! instead: after a line that is not a record tabix stops with an error and
+//! mmbt goes on (so tabix's output must begin mmbt's), and a leading
+//! `track` line is a header line for mmbt.
 //!
 //! Skips when tabix 1.19 is not found (`MMBT_TABIX` names it);
 //! `MMBT_TABIX_CASES` sets the number of cases (default 300).
@@ -110,21 +115,38 @@ fn commas(n: u64) -> String {
     o
 }
 
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Bed,
+    Gff,
+    Vcf,
+}
+
 struct Case {
     data: Vec<u8>,
-    gff: bool,
+    kind: Kind,
+    /// no preset given: both tools pick it, from the name or the data
+    detect: bool,
+    /// the files are named `.vcf.gz`
+    vcf_name: bool,
     /// CSI's min_shift
     csi: Option<u32>,
     regions: Vec<String>,
     header: bool,
     /// a leading track line (mmbt's header, tabix's unreadable record)
     track: bool,
+    /// a VCF header with `##contig` lengths, which size a CSI index
+    sized: bool,
 }
 
 const NAMES: &[&str] = &["chr1", "chr2", "chr10", "chrX", "scaffold_7", "a", "HLA-A*01:01", "x:1-5", "x", "chrUn_KI270742v1"];
 
 fn make(r: &mut Rng) -> Case {
-    let gff = r.chance(5);
+    let kind = match r.below(10) {
+        0 | 1 => Kind::Gff,
+        2..=4 => Kind::Vcf,
+        _ => Kind::Bed,
+    };
     let csi = r.chance(4).then(|| *r.pick(&[10u32, 12, 14, 16, 20]));
     let big = r.chance(8);
     let mut names: Vec<&str> = Vec::new();
@@ -135,10 +157,49 @@ fn make(r: &mut Rng) -> Case {
         }
     }
     let mut lines: Vec<String> = Vec::new();
+    let mut fileformat = false;
+    let mut sized = false;
+    if kind == Kind::Vcf {
+        fileformat = !r.chance(10);
+        if fileformat {
+            lines.push("##fileformat=VCFv4.2".into());
+        }
+        if r.chance(2) {
+            // lengths that size a CSI index: about right, shorter than the
+            // records, long enough for more levels, or written oddly
+            for n in &names {
+                let len: u64 = match r.below(6) {
+                    0 => 1000,
+                    1 => 1 << 29,
+                    2 => 1 << *r.pick(&[30u32, 33, 35, 36]),
+                    _ => 250_000_000 + r.below(1000),
+                };
+                let line = match r.below(8) {
+                    0 => format!("##contig=<ID={n}>"),
+                    1 => format!("##contig=<ID={n}, length = {len}>"),
+                    2 => format!("##contig=<ID=length{},length={len}>", r.below(9)),
+                    _ => format!("##contig=<ID={n},length={len}>"),
+                };
+                sized |= line.contains("length");
+                lines.push(line);
+            }
+        }
+        lines.push("##INFO=<ID=END,Number=1,Type=Integer,Description=\"End position\">".into());
+        if r.chance(6) {
+            // a header longer than a BGZF block
+            for i in 0..r.below(3000) {
+                lines.push(format!("##INFO=<ID=X{i},Number=1,Type=String,Description=\"{}\">", "d".repeat(r.below(80) as usize)));
+            }
+        }
+        if r.chance(10) {
+            lines.push(format!("##note={}", "n".repeat(70_000 + r.below(70_000) as usize)));
+        }
+        lines.push("#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1".into());
+    }
     for _ in 0..r.below(3) {
         lines.push(format!("#comment {}", r.below(100)));
     }
-    let track = !gff && r.chance(15);
+    let track = kind == Kind::Bed && r.chance(15);
     if track {
         lines.insert(0, "track name=t description=\"x\"".into());
     }
@@ -160,6 +221,9 @@ fn make(r: &mut Rng) -> Case {
         if r.chance(60) {
             // past what a .tbi holds (2^29)
             s = (1 << 29) - r.below(3000);
+        } else if r.chance(80) {
+            // past 2^32: past a CSI index sized by short ##contig lengths
+            s = (1 << 32) - r.below(3000);
         }
         for _ in 0..n {
             s += r.below(gap);
@@ -190,16 +254,55 @@ fn make(r: &mut Rng) -> Case {
                     v.to_string()
                 }
             };
-            let line = if gff {
-                format!("{name}\tsrc\tgene\t{}\t{}\t.\t{}\t.\tID=g{}", num(r, s + 1), num(r, e), r.pick(&["+", "-"]), r.below(1000))
-            } else if r.chance(50) {
-                format!("{name}\t{}", num(r, s))
-            } else {
-                let mut l = format!("{name}\t{}\t{}", num(r, s), num(r, e));
-                for _ in 0..r.below(4) {
-                    l.push_str(&format!("\tf{}", r.below(1000)));
+            let line = match kind {
+                Kind::Gff => {
+                    format!("{name}\tsrc\tgene\t{}\t{}\t.\t{}\t.\tID=g{}", num(r, s + 1), num(r, e), r.pick(&["+", "-"]), r.below(1000))
                 }
-                l
+                Kind::Vcf => {
+                    let len = len.max(1);
+                    let end = s + len;
+                    let ty = r.below(10);
+                    let (rf, alt, info): (String, String, String) = if ty < 3 {
+                        ("C".into(), "T".into(), format!("DP={}", r.below(100)))
+                    } else if ty < 5 && len <= 5000 {
+                        ("A".repeat(len as usize), "A".into(), ".".into())
+                    } else if ty < 8 {
+                        let info = match r.below(9) {
+                            0 => format!("END={}", num(r, end)),
+                            1 => format!("SVTYPE=DEL;SVEND=7;END={end}"),
+                            2 => format!("SVTYPE=DEL;END=.;SVLEN=-{len}"),
+                            // at or before POS: ignored
+                            3 => format!("SVTYPE=DEL;END={}", s.saturating_sub(r.below(5))),
+                            // not END
+                            4 => format!("SVEND={end}"),
+                            5 => format!("SVTYPE=INS;END={}", s + 1),
+                            6 => format!("END= {end}"),
+                            7 => "END=x".to_string(),
+                            _ => format!("SVTYPE=DEL;END={end};SVLEN=-{len}"),
+                        };
+                        ("N".into(), "<DEL>".into(), info)
+                    } else {
+                        ("N".into(), format!("N[{}:{}[", r.pick(NAMES), r.below(1_000_000)), "SVTYPE=BND".into())
+                    };
+                    // no REF and no END: tabix ends the record at 1, before
+                    // its begin
+                    let (rf, info) = if faulty && fault == 2 { (String::new(), ".".to_string()) } else { (rf, info) };
+                    let mut l = format!("{name}\t{}\t.\t{rf}\t{alt}", num(r, s + 1));
+                    match r.below(12) {
+                        0 => {}
+                        1 => l.push_str(&format!("\t50\tPASS\t{info}")),
+                        _ => l.push_str(&format!("\t50\tPASS\t{info}\tGT\t0|1")),
+                    }
+                    l
+                }
+                Kind::Bed if r.chance(50) => format!("{name}\t{}", num(r, s)),
+                Kind::Bed => {
+                    let mut l = format!("{name}\t{}\t{}", num(r, s), num(r, e));
+                    for _ in 0..r.below(4) {
+                        l.push_str(&format!("\tf{}", r.below(1000)));
+                    }
+                    l
+                }
             };
             lines.push(line);
             if r.chance(150) {
@@ -246,7 +349,9 @@ fn make(r: &mut Rng) -> Case {
         };
         regions.push(reg);
     }
-    Case { data, gff, csi, regions, header, track }
+    let vcf_name = kind == Kind::Vcf && r.chance(3);
+    let detect = vcf_name || (fileformat && r.chance(2));
+    Case { data, kind, detect, vcf_name, csi, regions, header, track, sized }
 }
 
 struct Ran {
@@ -270,13 +375,20 @@ fn check(case: &Case, mmbt: &Path, tabix: &Path, dir: &Path) -> Result<Agreed, S
     let _ = std::fs::remove_dir_all(dir);
     std::fs::create_dir_all(dir).unwrap();
     // two copies: one gets tabix's index, the other mmbt's
-    let (t, m) = ("t.gz", "m.gz");
+    let (t, m) = if case.vcf_name { ("t.vcf.gz", "m.vcf.gz") } else { ("t.gz", "m.gz") };
     std::fs::write(dir.join(t), &case.data).unwrap();
     std::fs::write(dir.join(m), &case.data).unwrap();
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-    let preset = if case.gff { "gff" } else { "bed" };
-    let mut ti = s(&["-p", preset]);
-    let mut mi = s(&["-q", "index", m, "--preset", preset]);
+    let preset = match case.kind {
+        Kind::Bed => "bed",
+        Kind::Gff => "gff",
+        Kind::Vcf => "vcf",
+    };
+    let mut ti = if case.detect { Vec::new() } else { s(&["-p", preset]) };
+    let mut mi = s(&["-q", "index", m]);
+    if !case.detect {
+        mi.extend(s(&["--preset", preset]));
+    }
     if let Some(ms) = case.csi {
         ti.extend(s(&["-C", "-m", &ms.to_string()]));
         mi.extend(s(&["--csi", "--min-shift", &ms.to_string()]));
@@ -353,6 +465,9 @@ fn index_and_query_match_tabix() {
     let (mut compared, mut refused, mut lines) = (0, 0, 0);
     let mut fails = Vec::new();
     let mut reasons = std::collections::BTreeMap::new();
+    // compared cases by kind: [all, CSI, preset picked by the tools, CSI
+    // sized by ##contig lengths]
+    let mut kinds: std::collections::BTreeMap<String, [u32; 4]> = std::collections::BTreeMap::new();
     for i in 0..n {
         let mut r = Rng(seed * 1_000_003 + i);
         let case = make(&mut r);
@@ -360,6 +475,11 @@ fn index_and_query_match_tabix() {
             Ok(Agreed::Compared(l)) => {
                 compared += 1;
                 lines += l;
+                let k = kinds.entry(format!("{:?}", case.kind)).or_default();
+                k[0] += 1;
+                k[1] += case.csi.is_some() as u32;
+                k[2] += case.detect as u32;
+                k[3] += (case.csi.is_some() && case.sized) as u32;
             }
             Ok(Agreed::BothRefused(why)) => {
                 refused += 1;
@@ -379,6 +499,10 @@ fn index_and_query_match_tabix() {
     }
     let _ = std::fs::remove_dir_all(&base);
     eprintln!("tabix: {n} cases: {compared} compared ({lines} lines printed), {refused} refused by both, {} differ", fails.len());
+    for (k, [all, csi, detect, sized]) in &kinds {
+        let sized = if *sized > 0 { format!(", {sized} of them sized by ##contig lengths") } else { String::new() };
+        eprintln!("  compared {k}: {all} ({csi} CSI{sized}, {detect} with the preset picked from the name or data)");
+    }
     for (why, k) in &reasons {
         eprintln!("  refused {k}: {why}");
     }
