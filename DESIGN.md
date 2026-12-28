@@ -549,7 +549,15 @@ Speed and memory.
   tabix keeps). A sequence's bins are built from the index only when a query first needs them
   (`Ref` is lazy; reading checks the whole index): a query of one region went from 185M to 82M
   instructions and 4,860 to 1,790 page faults. With `-j`, the first block of each chunk of the
-  next regions (up to 64 blocks) is inflated on all threads before they are read; where reading
+  next regions that reading will most likely reach (up to 64 blocks) is inflated on all threads
+  before they are read. With a `.tbi`, those are the first chunk and the chunks starting before
+  the linear index's entries for the two windows after the region, where the first records past
+  it lie: reading stops at the first of those. In a VCF, half of a region's chunks hold
+  structural variants in larger bins and lie beyond that point; on 5M VCF records, 1,000
+  regions of 10 kb inflated 1,777 blocks ahead of reading, of which 971 were read, and now 965,
+  all read (6 threads: median 116 to 80 ms, CPU 275 to 170 ms, on farm22-agentic1). A CSI index
+  has no linear index, and reading starts at a bin's start and passes most chunks, so all are
+  inflated ahead, as before. Where reading
   goes on past the blocks held, the cursor inflates the next ones together, one block at first,
   then twice as many each time, up to the chunk's end. A chunk can end far beyond where its
   region's records stop (with 10M lines, a 10 kb region's chunks lie in 8 Mb bins, about 18

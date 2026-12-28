@@ -1,0 +1,13 @@
+task	tool	threads	mean_s	sd_s	min_s	peak_rss_mb	same_output	input_bytes	node
+index_tbi_vcf	tabix	1	2.840	0.028	2.804	25	ref	212791961	node-10-8-2
+index_tbi_vcf	mmbt	1	1.961	0.029	1.933	31	yes	212791961	node-10-8-2
+index_tbi_vcf	mmbt	6	0.646	0.015	0.624	48	yes	212791961	node-10-8-2
+index_csi_vcf	tabix	1	3.331	0.171	3.235	23	ref	212791961	node-10-8-2
+index_csi_vcf	mmbt	1	2.048	0.040	2.009	30	yes	212791961	node-10-8-2
+index_csi_vcf	mmbt	6	0.709	0.021	0.679	46	yes	212791961	node-10-8-2
+query_vcf_1000_regions	tabix	1	0.138	0.006	0.136	23	ref	212791961	node-10-8-2
+query_vcf_1000_regions	mmbt	1	0.129	0.000	0.129	49	yes	212791961	node-10-8-2
+query_vcf_1000_regions	mmbt	6	0.076	0.004	0.070	51	yes	212791961	node-10-8-2
+query_vcf_chr1	tabix	1	0.115	0.002	0.114	23	ref	212791961	node-10-8-2
+query_vcf_chr1	mmbt	1	0.071	0.000	0.071	25	yes	212791961	node-10-8-2
+query_vcf_chr1	mmbt	6	0.051	0.006	0.045	26	yes	212791961	node-10-8-2

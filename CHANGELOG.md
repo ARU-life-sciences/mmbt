@@ -7,6 +7,9 @@
   the length of REF, so `mmbt query` finds structural variants by their END too. A CSI index is
   sized from the header's `##contig` lengths, as tabix sizes it. The index is tabix 1.19's, the
   same bytes once decompressed.
+- `mmbt query -j N` with a `.tbi` reads ahead only the chunks a region will most likely reach. In
+  a VCF, half of each region's chunks hold structural variants beyond where reading stops: 1,000
+  regions of 10 kb on 6 threads went from 116 to 80 ms (median). Output is unchanged.
 - mmft 0.9.0. Nothing changes for mmbt: 0.9.0 only adds to mmft's API.
 
 ## 0.3.0 (Athroostachys)

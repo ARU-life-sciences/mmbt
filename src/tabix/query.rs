@@ -9,6 +9,30 @@ use super::region::{Parsed, parse_region};
 use anyhow::{Result, bail};
 use std::io::Write;
 
+/// Where reading the region ending at `end` (exclusive) of sequence `tid`
+/// most likely stops, so that only the chunks before it are inflated ahead
+/// of reading: the larger of a `.tbi` linear index's entries for the two
+/// windows after the one holding `end - 1`, about where the first records
+/// past the region lie. Reading stops at the first of those, and chunks
+/// that start after it are never reached (in a VCF, half of a region's
+/// chunks, holding structural variants in larger bins). `u64::MAX` (every
+/// chunk) near the end of the linear index, and for a CSI index, which has
+/// none: there reading starts where a bin starts, before the region, and
+/// goes on through most of the chunks. Only a guess: reading does not
+/// depend on it.
+fn likely_stop(idx: &Index, tid: i32, end: i64) -> u64 {
+    if idx.format != Format::Tbi {
+        return u64::MAX;
+    }
+    let Some(r) = usize::try_from(tid).ok().and_then(|t| idx.refs.get(t)) else { return 0 };
+    let lin = r.linear();
+    let w = ((end.max(1) - 1) >> idx.min_shift) as usize + 1;
+    if w + 1 >= lin.len() {
+        return u64::MAX;
+    }
+    lin[w].max(lin[w + 1])
+}
+
 /// The chunks htslib reads for `[beg, end)` of sequence `tid`: `None`
 /// when htslib makes no iterator, else the chunks (maybe none).
 pub(crate) fn chunks(idx: &Index, tid: i32, beg: i64, end: i64) -> Option<Vec<(u64, u64)>> {
@@ -262,16 +286,19 @@ impl<'a> Query<'a> {
                 }
                 Target::Range(..) => {
                     // the next regions, up to PREFETCH blocks between them:
-                    // the first of each chunk, which reading always needs
-                    // (how far it reads on is not known; the cursor reads
-                    // ahead as it goes)
+                    // the first block of the chunks reading will most likely
+                    // reach (how far it reads on is not known; the cursor
+                    // reads ahead as it goes)
                     let mut batch = Vec::new();
                     let mut starts = Vec::new();
                     while let Some(&Target::Range(tid, b, e)) = targets.get(t) {
                         let off = chunks(self.index, tid, b, e);
                         if self.cur.threads() > 1 {
-                            for &(u, _) in off.iter().flatten() {
-                                self.cur.block_starts(u >> 16, u >> 16, PREFETCH, &mut starts);
+                            let stop = likely_stop(self.index, tid, e);
+                            for (k, &(u, _)) in off.iter().flatten().enumerate() {
+                                if k == 0 || u < stop {
+                                    self.cur.block_starts(u >> 16, u >> 16, PREFETCH, &mut starts);
+                                }
                             }
                         }
                         batch.push((tid, b, e, off));

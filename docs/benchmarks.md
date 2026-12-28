@@ -1,6 +1,6 @@
 # mmbt benchmarks
 
-The dust intervals are `mmft dust` on the *Adonis annua* assembly GCA_964200825.2 (14.1 Gb). The scripts are `benches/sort_merge.sh`, `benches/intersect.sh` and `benches/tabix.sh`; their results are in `benches/results/`.
+The dust intervals are `mmft dust` on the *Adonis annua* assembly GCA_964200825.2 (14.1 Gb). The scripts are `benches/sort_merge.sh`, `benches/intersect.sh`, `benches/tabix.sh` and `benches/tabix_vcf.sh`; their results are in `benches/results/`.
 
 On 6 cores, mean of 3 runs, every output byte-identical to bedtools'. synth: 10M random BED6
 lines; for the overlap commands A is 1M lines and B 10M, on 24 chromosomes. dust: the 14.3M
@@ -33,4 +33,18 @@ chromosomes are longer than a `.tbi` holds), mean of 5 runs, every output byte-i
 
 Indexing on one thread needed 24 MB (synth) and 74 MB (dust), tabix 28 and 78 MB. Results:
 `benches/results/tabix.2026-12-16.tsv`.
+
+VCF, against `tabix -p vcf`: 5M synthetic records (`benches/tabix_vcf.sh`: 24 chromosomes of
+50-250 Mb, three samples, INFO as bcftools call writes it, 5% `<DEL>` records ending at
+INFO/END; 213 MB as BGZF), mean of 10 runs on 6 cores, every output byte-identical:
+
+| task | tabix | mmbt, 1 thread | mmbt, 6 threads |
+|---|---|---|---|
+| `index` | 2.84 s | 1.96 s | 0.65 s |
+| `index --csi` | 3.33 s | 2.05 s | 0.71 s |
+| `query`, 1,000 regions of 10 kb | 0.138 s | 0.129 s | 0.076 s |
+| `query`, one chromosome | 0.115 s | 0.071 s | 0.051 s |
+
+Indexing on one thread needed 31 MB (tabix 25 MB). Results:
+`benches/results/tabix_vcf.2026-12-28.tsv`.
 
