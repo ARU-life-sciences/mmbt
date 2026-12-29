@@ -1,12 +1,14 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (Stephania)
 
 - `mmbt index` indexes VCF as `tabix -p vcf` does (`--preset vcf`, or picked from a `.vcf.gz`
   name or a first line starting `##fileformat=VCF`): a record ends at its INFO/END, or at POS plus
   the length of REF, so `mmbt query` finds structural variants by their END too. A CSI index is
   sized from the header's `##contig` lengths, as tabix sizes it. The index is tabix 1.19's, the
-  same bytes once decompressed.
+  same bytes once decompressed. On a VCF of 5M records, a `.tbi` takes 1.96 s on one thread and
+  0.65 s on six (tabix 2.84 s); 1,000 regions 0.129 s and 0.076 s (tabix 0.138 s). Results:
+  `benches/results/tabix_vcf.2026-12-28.tsv`.
 - `mmbt query -j N` with a `.tbi` reads ahead only the chunks a region will most likely reach. In
   a VCF, half of each region's chunks hold structural variants beyond where reading stops: 1,000
   regions of 10 kb on 6 threads went from 116 to 80 ms (median). Output is unchanged.
